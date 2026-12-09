@@ -1,0 +1,22 @@
+[package]
+name = "lightbox-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lightbox-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+lightbox-api = { path = "../lightbox-api" }
+lightbox-db = { path = "../lightbox-db" }
+lightbox-jobs = { path = "../lightbox-jobs" }
+lightbox-realtime = { path = "../lightbox-realtime" }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

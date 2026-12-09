@@ -1,0 +1,7 @@
+version=v3.4.2
+git=b6b4b80df113656bfa4872cab31c7319e89438a9
+migration=1792568637987-AddAssetOwnerIdUpdateIdIndex
+openapi_sha256=5f107d6fb464351992d18eff2540ce6ef21e150ed6510ca0bf2a4d7646b79a77
+postgres_image=ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+server_image=ghcr.io/immich-app/immich-server:v3.4.2
+ml_image=ghcr.io/immich-app/immich-machine-learning:v3.4.2
