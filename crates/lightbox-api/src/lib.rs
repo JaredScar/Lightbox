@@ -293,10 +293,11 @@ mod tests {
             .find_map(|line| line.strip_prefix("openapi_sha256="))
             .expect("pin");
         assert_eq!(hash, crate::generated::routes::OPENAPI_SHA256);
-        let spec = include_str!("../../../open-api/immich-openapi-specs.json");
+        let spec =
+            include_str!("../../../open-api/immich-openapi-specs.json").replace("\r\n", "\n");
         let digest = hex::encode(sha2::Sha256::digest(spec.as_bytes()));
         assert_eq!(digest, hash);
-        let value: serde_json::Value = serde_json::from_str(spec).expect("openapi json");
+        let value: serde_json::Value = serde_json::from_str(&spec).expect("openapi json");
         let methods = value["paths"]
             .as_object()
             .expect("paths")

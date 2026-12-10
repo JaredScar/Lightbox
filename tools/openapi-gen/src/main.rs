@@ -20,6 +20,8 @@ fn main() -> ExitCode {
         eprintln!("read {}: {error}", spec_path.display());
         std::process::exit(1);
     });
+    // Windows checkout turns the LF git blob into CRLF. The pin is the LF file.
+    let bytes = lf_bytes(&bytes);
     let digest = hex::encode(Sha256::digest(&bytes));
     let spec: Value = serde_json::from_slice(&bytes).expect("openapi json");
     let mut routes = Vec::new();
@@ -73,4 +75,12 @@ fn main() -> ExitCode {
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn lf_bytes(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .copied()
+        .filter(|byte| *byte != b'\r')
+        .collect()
 }

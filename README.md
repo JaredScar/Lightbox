@@ -11,7 +11,7 @@ The pin is in [`UPSTREAM_VERSION`](UPSTREAM_VERSION):
 | Release | Immich v3.4.2 |
 | Git | `b6b4b80df113656bfa4872cab31c7319e89438a9` |
 | Migration | `1792568637987-AddAssetOwnerIdUpdateIdIndex` |
-| OpenAPI SHA-256 | `5f107d6fb464351992d18eff2540ce6ef21e150ed6510ca0bf2a4d7646b79a77` |
+| OpenAPI SHA-256 | `b5e0f4cfb68471edd5d57e2fc481cac1f4fb9e1e67124574f9c8f4e0e13d1be4` |
 | Routes | 287 method/path pairs, without the `/api` prefix |
 
 `GET /api/server/version` reports major 3, minor 4, patch 2, `featureLevel` 2. `GET /api/server/about` identifies this process as Lightbox. `licensed` is true when a verified server license is stored.
