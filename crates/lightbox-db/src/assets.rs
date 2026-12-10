@@ -350,6 +350,44 @@ pub async fn asset_file_path(
     .await
 }
 
+pub async fn delete_asset_file(
+    pool: &PgPool,
+    asset_id: Uuid,
+    kind: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"DELETE FROM asset_file WHERE "assetId" = $1 AND type = $2 AND "isEdited" = false"#,
+    )
+    .bind(asset_id)
+    .bind(kind)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn locked_exif(
+    pool: &PgPool,
+    asset_id: Uuid,
+) -> Result<Option<(Vec<String>, serde_json::Value)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT COALESCE("lockedProperties", '{}'),
+               jsonb_build_object(
+                   'description', description,
+                   'dateTimeOriginal', "dateTimeOriginal",
+                   'latitude', latitude,
+                   'longitude', longitude,
+                   'rating', rating,
+                   'timeZone', "timeZone"
+               )
+        FROM asset_exif WHERE "assetId" = $1
+        "#,
+    )
+    .bind(asset_id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn asset_file_paths(pool: &PgPool, asset_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(r#"SELECT path FROM asset_file WHERE "assetId" = $1"#)
         .bind(asset_id)
@@ -1024,6 +1062,16 @@ pub async fn upsert_embedding(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn stored_embedding(
+    pool: &PgPool,
+    asset_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT embedding::text FROM smart_search WHERE "assetId" = $1"#)
+        .bind(asset_id)
+        .fetch_optional(pool)
+        .await
 }
 
 pub async fn nearest_duplicate(

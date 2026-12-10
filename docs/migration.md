@@ -25,5 +25,5 @@ Lightbox does not write `version_history` and does not add tables. Files follow 
 What rollback does not undo:
 
 - Jobs that Lightbox finished are recorded on `asset_job_status` the same way upstream records them.
-- Thumbnails were encoded by the `image` crate, not libvips. Upstream may regenerate one if it decides the file is stale. HEIC and RAW files that Lightbox could not decode have no thumbnail until upstream or a later job creates one.
-- Face rows are a nearest-neighbor clustering, not upstream's clustering. People created by Lightbox will still be in the database after rollback.
+- Thumbnails come from `vips thumbnail` when `vips` is installed, and from the `image` crate otherwise. They were not compared byte for byte with sharp. HEIC and RAW need a `vips` build that can read them.
+- Face rows follow the v3.4.2 deferred core-face job. They were not compared with an upstream library's clusters. People created by Lightbox stay in the database after rollback.

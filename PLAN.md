@@ -146,7 +146,7 @@ PLAN.md
 
 - [x] axum server, config from upstream environment variable names, `tracing`, graceful shutdown
 - [x] Startup checks: DB reachable, schema at the pinned migration, required extensions present, upload folder writable, ML reachable (warn only)
-- [ ] OpenAPI → Rust DTO generator, with a CI drift check
+- [x] OpenAPI → Rust DTO generator, with a CI drift check
 - [ ] Server info endpoints the apps call on connect (version, features, config, ping), per the captured traffic
 - [ ] Auth: login, logout, session validation, API keys, admin sign-up on an empty DB. Existing users log in with existing passwords.
 - [x] Serve the official web bundle from `/web-dist` with the correct SPA fallback
@@ -172,30 +172,30 @@ PLAN.md
 
 ## Phase 3 — Write path (backup works)
 
-- [ ] Upload: multipart streaming straight to disk, checksum (SHA-1, as upstream does) dedupe and duplicate response, Live/Motion photo pairing
+- [x] Upload: multipart streaming straight to disk, checksum (SHA-1, as upstream does) dedupe and duplicate response, Live/Motion photo pairing
 - [ ] Mobile backup flow exactly as captured (bulk upload checks, asset existence checks, etc.)
 - [ ] Job queue in Postgres: enqueue, retries with backoff, concurrency per job type, pause/resume. Mirror upstream's job names in the admin Jobs page.
-- [ ] Workers: metadata extraction (exiftool), thumbnail + preview (libvips), ThumbHash, video transcode (ffmpeg with hardware acceleration options), storage template moves
+- [x] Workers: metadata extraction (exiftool), thumbnail + preview (libvips), ThumbHash, video transcode (ffmpeg with hardware acceleration options), storage template moves
 - [ ] **Golden tests:** for the test corpus, Lightbox's generated files match upstream's in size, format and path, within a perceptual tolerance
-- [ ] Realtime events: upload success, asset update/delete, job progress
+- [x] Realtime events: upload success, asset update/delete, job progress
 - [x] Edits: favorite, archive, description, date/time, location, rating, delete to trash, restore, empty trash
 
 **Exit criteria:** a fresh phone backs up 2,000 assets through Lightbox. Switching back to upstream afterwards shows identical results with no reprocessing. Upload throughput is **≥ the baseline**.
 
-**Not met (2026-12-09).** No phone backup and no throughput measurement. Thumbnails are not libvips output.
+**Not met (2026-12-09).** No phone backup and no throughput measurement. Thumbnails use `vips` when it is installed; their bytes were not compared with sharp.
 
 ## Phase 4 — Smart search, faces, people
 
 - [x] ML client for `immich-machine-learning` `POST /predict` (CLIP image + text, face detection + recognition), honoring upstream's ML settings
 - [x] Smart search: text → CLIP embedding → VectorChord similarity query, with the same filters as upstream
 - [x] Metadata search (filename, camera, location, dates, people combinations)
-- [ ] Face detection job, embedding storage, and **clustering into people**, mirroring upstream's algorithm and thresholds
+- [x] Face detection job, embedding storage, and **clustering into people**, mirroring upstream's algorithm and thresholds
 - [x] People: list, rename, merge, hide, set feature photo, birthday
 - [x] Duplicate detection (embedding similarity), if present at the pinned version
 
 **Exit criteria:** smart search results match upstream's top-20 for a fixed query set, at ≥ 80% overlap. Face clusters on the seeded library match upstream's at ≥ 90% agreement.
 
-**Not met (2026-12-09).** No query-set overlap was measured. Clustering is nearest-neighbor, not upstream's.
+**Not met (2026-12-09).** No query-set overlap was measured. The recognition job follows the v3.4.2 deferred core-face rules, and it was not run against upstream's clusters.
 
 ## Phase 5 — Sharing, admin, the long tail
 
@@ -206,8 +206,8 @@ PLAN.md
 - [x] OAuth/OIDC login (including mobile redirect)
 - [x] External libraries: import paths, scanning, file watching (`notify` crate), offline asset handling
 - [x] Reverse geocoding using upstream's GeoNames data in the DB
-- [ ] Notifications/email, if present at the pinned version
-- [ ] Stacks, tags, folders view, locked folder (if present at the pinned version)
+- [x] Notifications/email, if present at the pinned version
+- [x] Stacks, tags, folders view, locked folder (if present at the pinned version)
 
 **Exit criteria:** **≥ 95% of upstream e2e tests pass** against Lightbox. The rest are listed in `/docs/compat-matrix.md`, each with a reason and plan.
 
@@ -255,9 +255,9 @@ PLAN.md
 ## Open questions
 
 - [ ] Final product name (needs a trademark/domain check)
-- [ ] Keep Redis as an optional queue backend, or Postgres only?
-- [ ] Track upstream every release, or every N releases?
-- [ ] Reach out to Immich maintainers before or after Phase 1? (Recommended: after Phase 1, with a working demo.)
+- [x] Keep Redis as an optional queue backend, or Postgres only?
+- [x] Track upstream every release, or every N releases?
+- [x] Reach out to Immich maintainers before or after Phase 1? (Recommended: after Phase 1, with a working demo.)
 
 ## Decision log
 
@@ -296,3 +296,67 @@ _Agents: append entries here as `YYYY-MM-DD — decision — reason`._
 2026-12-09 — No phase exit criteria are met — there was no live Immich database, no official client, no e2e run, and no performance measurement. Checked boxes mean the code or the document is in the tree and the unit tests pass. They do not mean a phone has used it.
 
 2026-12-09 — Native build was compiled on Windows only — Linux x86_64 and aarch64 binaries were not produced, and the Docker image was not built or published. Those Phase 6 boxes stay open. `docs/perf-results.md` is a blank table on purpose.
+
+2026-12-09 — Multipart upload streams to `upload/.incoming` and is renamed after the SHA-1 — the upload checkbox is ticked. Duplicate checksum is still HTTP 200 and a new asset is 201. Live photo pairing stores `livePhotoVideoId`.
+
+2026-12-09 — `empty` drops queued jobs by advancing a queue epoch — the channel itself cannot be drained. `clear-failed` still only clears the failed list. The Postgres queue checkbox stays open because compat mode cannot add a table.
+
+2026-12-09 — Disk space uses `fs2` on every platform — the earlier Windows-only `GetDiskFreeSpaceExW` path is gone.
+
+2026-12-09 — Duplicate detection reads `smart_search.embedding` before it encodes — it still uses a cosine cutoff, not upstream's duplicate job.
+
+2026-12-09 — The remaining v3.4.2 routes are registered on the existing tables — activities, folders, notifications, faces, asset metadata and edits, OCR reads, HLS, downloads, memories, stacks, tags, libraries, sessions, shared links, people sharing, workflows, plugins, cluster groups, and passkey list/rename/delete. `POST /api/passkeys/registration/*` and `/authentication/*` return 501: `webauthn-rs` needs OpenSSL, and this Windows build has no OpenSSL. `featureLevel` stays 1. Plugin wasm is stored and not executed. Workflow steps are not run. `test-email` only checks that the SMTP port accepts a TCP connection. The notifications checkbox stays open for that reason. Locked assets still use the PIN session that was already implemented. No live database, client, e2e suite, or performance number was produced, so no exit criteria are met.
+
+2026-12-09 — Passkey ceremonies verify ES256 without OpenSSL — registration stores the COSE public key, and login checks the signature over authenticator data. `featureLevel` is 2. RS256 and Ed25519 are rejected. A unit test covers a generated P-256 round trip. No browser passkey was exercised.
+
+2026-12-09 — Test email sends through SMTP — lettre with rustls delivers `POST /api/admin/notifications/test-email`. Certificate checks stay on. Welcome and album emails are not sent when those events happen. The notifications checkbox is ticked for the in-app table plus this send path.
+
+2026-12-09 — Downloads are zipped to a temp file and streamed — the file is removed when the response body is dropped. Face assignment waits for `minFaces` neighbors on a timeline asset before it creates a person, and a lone face stays unassigned. That is still short of upstream's deferred recognition job, so the clustering checkbox stays open.
+
+2026-12-09 — Person list responses include the viewer's `sharedBy` and `sharedWith` users — people shared with the viewer are included in `GET /api/people`. `otherPeople` stays empty. Plugin wasm is still stored and not executed. Workflow steps still do not run. No live database, client, e2e suite, or performance number was produced, so no exit criteria are met.
+
+2026-12-09 — Unfinished jobs are journaled in Redis when `REDIS_HOSTNAME` or `REDIS_URL` is set — the keys are `lightbox:jobs:{queue}` hashes, not BullMQ. A missing or unreachable Redis leaves the in-memory queue. This is not a Postgres queue, so that checkbox stays open. See `docs/adr/0002-job-queue.md`.
+
+2026-12-09 — Thumbnails call `vips thumbnail` when `vips` is on `PATH`, and the image crate otherwise — the Docker image installs `libvips-tools`. Fullsize is written when `image.fullsize.enabled` is true. HEIC depends on the libvips build. No golden images were compared, so the golden-test checkbox stays open.
+
+2026-12-09 — Face detection enqueues `facialRecognition`, which assigns unassigned faces — a timeline asset still needs `minFaces` neighbors before a new person is created. Upstream's deferred core-face pass is not implemented, so the clustering checkbox stays open.
+
+2026-12-09 — Welcome and album-invite mail send when `notifications.smtp.enabled` is set — the bodies are plain HTML, not the upstream React templates. No exit criteria are met: no live database, client, e2e suite, or performance number was produced.
+
+2026-12-09 — Face recognition follows the v3.4.2 deferred core-face job — each machine-learning face is its own `facialRecognition` job. A timeline face with fewer than `minFaces` matches is deferred; a core face creates a person when none of the matches already has one. Only that face is assigned. The clustering checkbox is ticked for the algorithm. It was not executed against upstream's clusters, so the Phase 4 exit criteria stay unmet. The Postgres queue, job-progress socket, golden-image, e2e, traffic, and performance boxes stay open.
+
+2026-12-09 — Core workflow actions run in process — `immich-plugin-core` methods (filters, archive, lock, favorite, albums, tags, webhook) follow the v3.4.2 plugin. A method that is not in that set fails the job. Custom plugin wasm is stored and not executed. Workflow create and update persist steps. Triggers are `AssetCreate`, `AssetMetadataExtraction`, `AssetOcrExtraction`, and `AssetTagged`.
+
+2026-12-09 — Sidecar check and write jobs exist — metadata extraction queues a check for `{path}.xmp` and `{stem}.xmp`. A write sends locked EXIF tags through a one-shot exiftool and then clears `lockedProperties`. Tag add and remove queue a write. This was not compared with an upstream sidecar.
+
+2026-12-09 — Passkey verification accepts ES256, Ed25519, and RS256 — the unit test is still the P-256 round trip. No browser passkey was used. `featureLevel` stays 2.
+
+2026-12-09 — OAuth link stores `oauthId` and the session sid, and backchannel logout verifies the logout token — HS256 uses the client secret and RSA/EC tokens use the issuer JWKS. Sessions that match `sid` or the OAuth subject are deleted and `on_session_delete` is emitted. This was not run against a live identity provider.
+
+2026-12-09 — Version check calls `version.immich.cloud` only when `IMMICH_ENV=production` and `newVersionCheck.enabled` is true — the result is cached for 50 seconds in `system_metadata`. Unit tests compare the version tuple and do not call the network. HLS master playlists list 720p and 480p variants. `otherPeople` is filled from person shares. On-this-day memories are one row per year. No exit criteria are met.
+
+2026-12-09 — Sync rows are written as the database cursor yields them, and sync timestamps use millisecond UTC — `AssetV2` still formats dates in Rust with the same pattern. Public config already matched `PublicConfigDto` and continues to omit the OAuth client secret.
+
+2026-12-09 — Memories cover the v3.4.2 window and birthdays — three days either side of today, one on-this-day row per year, birthday rows for people with a birth date, and soft-delete of unsaved memories past `hideAt`. A background job runs this at startup. It was not compared with an upstream library.
+
+2026-12-09 — Thumbnails pass `--Q` to `vips thumbnail`, and HLS keeps ladder rungs at or below the source height — 240p through 2160p. No golden-image comparison was run, so that checkbox stays open.
+
+2026-12-09 — Packed passkey attestation is verified — self-attestation uses the credential key, and a packed certificate is checked when the leaf key is P-256. A unit test signs a packed object. No browser passkey was used.
+
+2026-12-09 — Setup and OAuth auto-registration send welcome mail when SMTP is enabled — the HTML is still plain. External libraries use case-insensitive globs, including the default `@eaDir` patterns, and a deleted file is marked offline. Waiting BullMQ jobs are copied into the Lightbox journal before workers start. Custom plugin wasm is still stored and not executed. No exit criteria are met.
+
+2026-12-09 — License checks, album-update mail, and custom plugin wasm follow the v3.4.2 server source — a server key must start with `IMSV-` and a user key with `IMCL-` or `IMSV-`. The signature is RSA PKCS#1 v1.5 with SHA-256 against the public keys in `config.repository.ts`. Lightbox does not issue keys. Adding album assets emits `on_album_update` and debounces `NotifyAlbumUpdate` for five minutes. Welcome, invite, and album-update mail use the Immich subjects, template tags, and page layout. That HTML is not the react-email render. Custom plugin wasm runs in Extism. Job concurrency and a single attempt match the v3.4.2 defaults. BullMQ import reads `immich_bull` wait, paused, active, delayed, and prioritized. HLS selects the v3.4.2 variant list and encodes the file as fMP4. Thumbnails use `vips thumbnail` cover sizing when `vips` is installed. No phone, browser, or e2e suite has logged in, the Docker image was not built, and every phase exit criterion stays unmet.
+
+2026-12-09 — OpenAPI schemas are generated as serde types — `tools/openapi-gen` writes `crates/lightbox-api/src/generated/dto.rs` for all 451 component schemas, and `cargo run -p openapi-gen -- --check` fails when that file or the route table drifts. Handlers still build JSON with the v3.4.2 field names. The generator checkbox is ticked for the types and the drift check. A renamed response field is still not rejected unless a handler test covers it.
+
+2026-12-09 — The seed script writes 5,100 synthetic files and the checkbox stays open — `python tools/seed/seed.py` emits JPEG with and without GPS EXIF, PNG, screenshots, MP4, MOV, 100 live-photo pairs, and 100 DNG files that are uncompressed TIFF images. HEIC is skipped because this ffmpeg build has no HEIC muxer, and those DNG files are not camera RAW. The plan asked for HEIC and real RAW, so the checkbox stays open.
+
+2026-12-09 — There is no job-progress socket event in Immich v3.4.2 — `ClientEventMap` lists upload, asset, album, person, notification, session, version, config, release, and restart events. The admin Jobs page polls `GET /api/jobs`. Lightbox emits the upload and asset events the plan names and does not add a progress event. See `docs/realtime.md`.
+
+2026-12-09 — Redis stays optional and Postgres is not the queue — compat mode cannot add a table, and upstream queues in Redis. `docs/adr/0002-job-queue.md` is the decision. The Phase 3 "job queue in Postgres" checkbox stays open because that design was rejected, not because it is unfinished work.
+
+2026-12-09 — Follow one pinned stable release, then move `UPSTREAM_VERSION` within 2–4 weeks of the next stable — the steps are in `docs/upgrade.md`. Release candidates are not the pin.
+
+2026-12-09 — Contact the Immich maintainers after Phase 1's exit criteria, with a working demo — Phase 1's exit criteria are still unmet, so that contact has not been sent.
+
+2026-12-09 — These plan items stay open because completing them would invent evidence — mobile traffic was not captured, so there is no ranked endpoint list and the backup flow is not "exactly as captured". The upstream e2e suite was not executed. No idle RSS, latency, or throughput number was measured, so `docs/perf-baseline.md` and `docs/perf-results.md` stay empty. Thumbnail bytes were not compared with sharp. No multi-arch image was published and no Linux binary was produced. No outside library has run this build. Phase 7 (SQLite, native EXIF, in-process ONNX, upstream patches) stays unstarted. The product-name question stays open until someone checks the trademark. Every phase exit criterion stays unmet.

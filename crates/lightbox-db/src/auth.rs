@@ -107,6 +107,13 @@ pub async fn user_by_oauth(
         .await
 }
 
+pub async fn first_admin(pool: &PgPool) -> Result<Option<UserRecord>, sqlx::Error> {
+    let sql = format!(
+        r#"SELECT {USER_COLS} FROM "user" WHERE "isAdmin" = true AND "deletedAt" IS NULL ORDER BY "createdAt" LIMIT 1"#
+    );
+    sqlx::query_as(&sql).fetch_optional(pool).await
+}
+
 pub async fn list_users(pool: &PgPool) -> Result<Vec<UserRecord>, sqlx::Error> {
     let sql =
         format!(r#"SELECT {USER_COLS} FROM "user" WHERE "deletedAt" IS NULL ORDER BY "createdAt""#);
@@ -329,6 +336,65 @@ pub async fn delete_session(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<u6
     Ok(result.rows_affected())
 }
 
+pub async fn set_session_oauth(
+    pool: &PgPool,
+    session_id: Uuid,
+    oauth_sid: Option<&str>,
+    bearer: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(r#"UPDATE session SET "oauthSid" = $2, "oauthBearerToken" = $3 WHERE id = $1"#)
+        .bind(session_id)
+        .bind(oauth_sid)
+        .bind(bearer)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn invalidate_oauth_sessions(
+    pool: &PgPool,
+    oauth_sid: Option<&str>,
+    oauth_id: Option<&str>,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    let rows = match (oauth_sid, oauth_id) {
+        (Some(sid), Some(oauth_id)) => {
+            sqlx::query_as(
+                r#"
+                DELETE FROM session s
+                USING "user" u
+                WHERE s."userId" = u.id AND s."oauthSid" = $1 AND u."oauthId" = $2
+                RETURNING s.id, s."userId"
+                "#,
+            )
+            .bind(sid)
+            .bind(oauth_id)
+            .fetch_all(pool)
+            .await?
+        }
+        (None, Some(oauth_id)) => {
+            sqlx::query_as(
+                r#"
+                DELETE FROM session s
+                USING "user" u
+                WHERE s."userId" = u.id AND u."oauthId" = $1
+                RETURNING s.id, s."userId"
+                "#,
+            )
+            .bind(oauth_id)
+            .fetch_all(pool)
+            .await?
+        }
+        (Some(sid), None) => {
+            sqlx::query_as(r#"DELETE FROM session WHERE "oauthSid" = $1 RETURNING id, "userId""#)
+                .bind(sid)
+                .fetch_all(pool)
+                .await?
+        }
+        (None, None) => Vec::new(),
+    };
+    Ok(rows)
+}
+
 pub async fn delete_session_by_token(pool: &PgPool, token_hash: &[u8]) -> Result<(), sqlx::Error> {
     sqlx::query(r#"DELETE FROM session WHERE token = $1"#)
         .bind(token_hash)
@@ -497,6 +563,14 @@ pub async fn system_metadata(
         .bind(key)
         .fetch_optional(pool)
         .await
+}
+
+pub async fn delete_system_metadata(pool: &PgPool, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(r#"DELETE FROM system_metadata WHERE key = $1"#)
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn set_system_metadata(

@@ -264,9 +264,11 @@ pub fn default_system_config(ml_url: &str) -> Value {
             "hashVerificationEnabled": true
         },
         "image": {
-            "thumbnail": { "format": "webp", "size": 250, "quality": 80 },
-            "preview": { "format": "jpeg", "size": 1440, "quality": 80 },
-            "fullsize": { "enabled": false, "format": "jpeg", "quality": 80 }
+            "thumbnail": { "format": "webp", "size": 250, "quality": 80, "progressive": false },
+            "preview": { "format": "jpeg", "size": 1440, "quality": 80, "progressive": false },
+            "colorspace": "p3",
+            "extractEmbedded": false,
+            "fullsize": { "enabled": false, "format": "jpeg", "quality": 80, "progressive": false }
         },
         "machineLearning": {
             "enabled": true,
@@ -300,15 +302,34 @@ pub fn default_system_config(ml_url: &str) -> Value {
             "storageLabelClaim": "preferred_username"
         },
         "passkey": { "enabled": false },
-        "server": { "externalDomain": "", "loginPageMessage": "" },
+        "server": { "externalDomain": "", "loginPageMessage": "", "publicUsers": true },
         "ffmpeg": {
             "crf": 23,
+            "threads": 0,
             "preset": "ultrafast",
             "targetVideoCodec": "h264",
+            "acceptedVideoCodecs": ["h264"],
             "targetAudioCodec": "aac",
+            "acceptedAudioCodecs": ["aac", "mp3", "opus"],
+            "acceptedContainers": ["mov", "ogg", "webm"],
             "targetResolution": "720",
+            "maxBitrate": "0",
+            "bframes": -1,
+            "refs": 0,
+            "gopSize": 0,
+            "temporalAQ": false,
+            "cqMode": "auto",
+            "twoPass": false,
+            "preferredHwDevice": "auto",
+            "transcode": "required",
+            "tonemap": "hable",
             "accel": "disabled",
-            "realtime": { "enabled": false }
+            "accelDecode": true,
+            "realtime": {
+                "enabled": false,
+                "videoCodecs": ["h264", "hevc"],
+                "resolutions": [480, 720, 1080]
+            }
         },
         "job": {
             "thumbnailGeneration": { "concurrency": 3 },
@@ -320,11 +341,33 @@ pub fn default_system_config(ml_url: &str) -> Value {
             "ocr": { "concurrency": 1 }
         },
         "library": { "watch": { "enabled": false }, "scan": { "enabled": true } },
-        "notifications": { "smtp": { "enabled": false } },
+        "notifications": {
+            "smtp": {
+                "enabled": false,
+                "from": "",
+                "replyTo": "",
+                "transport": {
+                    "ignoreCert": false,
+                    "host": "",
+                    "port": 587,
+                    "secure": false,
+                    "username": "",
+                    "password": ""
+                }
+            }
+        },
+        "templates": {
+            "email": {
+                "welcomeTemplate": "",
+                "albumInviteTemplate": "",
+                "albumUpdateTemplate": ""
+            }
+        },
         "reverseGeocoding": { "enabled": true },
         "metadata": { "faces": { "import": false } },
         "theme": { "customCss": "" },
-        "backup": { "database": { "enabled": true } }
+        "backup": { "database": { "enabled": true } },
+        "newVersionCheck": { "enabled": true, "channel": "stable" }
     })
 }
 

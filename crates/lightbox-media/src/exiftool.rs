@@ -77,6 +77,25 @@ impl ExifTool {
             }
         }
     }
+
+    pub fn write_tags(&self, path: &Path, tags: &[(String, String)]) -> anyhow::Result<()> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let mut command = Command::new(&self.bin);
+        command.arg("-overwrite_original");
+        for (name, value) in tags {
+            command.arg(format!("-{name}={value}"));
+        }
+        let status = command
+            .arg(path)
+            .status()
+            .with_context(|| format!("run exiftool write {}", path.display()))?;
+        if !status.success() {
+            anyhow::bail!("exiftool could not write {}", path.display());
+        }
+        Ok(())
+    }
 }
 
 impl Default for ExifTool {

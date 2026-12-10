@@ -3,6 +3,7 @@
 pub const OPENAPI_SHA256: &str = "5f107d6fb464351992d18eff2540ce6ef21e150ed6510ca0bf2a4d7646b79a77";
 pub const ROUTE_COUNT: usize = 287;
 
+#[rustfmt::skip]
 pub static ROUTES: &[(&str, &str)] = &[
     ("delete", "/activities/{id}"),
     ("delete", "/admin/database-backups"),
@@ -87,14 +88,8 @@ pub static ROUTES: &[(&str, &str)] = &[
     ("get", "/assets/{id}/thumbnail"),
     ("get", "/assets/{id}/video/playback"),
     ("get", "/assets/{id}/video/stream/main.m3u8"),
-    (
-        "get",
-        "/assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8",
-    ),
-    (
-        "get",
-        "/assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}",
-    ),
+    ("get", "/assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8"),
+    ("get", "/assets/{id}/video/stream/{sessionId}/{variantIndex}/{filename}"),
     ("get", "/auth/status"),
     ("get", "/cluster-groups/requests"),
     ("get", "/cluster-groups/{id}/requests"),

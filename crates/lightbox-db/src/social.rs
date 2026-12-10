@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -68,6 +68,26 @@ pub async fn album_role(
     )
     .bind(album_id)
     .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn album_owned_by_name(
+    pool: &PgPool,
+    owner_id: Uuid,
+    name: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT a.id FROM album a
+        JOIN album_user au ON au."albumId" = a.id AND au."userId" = $1 AND au.role = 'owner'::album_user_role_enum
+        WHERE a."albumName" = $2 AND a."deletedAt" IS NULL
+        ORDER BY a."createdAt"
+        LIMIT 1
+        "#,
+    )
+    .bind(owner_id)
+    .bind(name)
     .fetch_optional(pool)
     .await
 }
@@ -144,16 +164,63 @@ pub async fn add_album_assets(
     pool: &PgPool,
     album_id: Uuid,
     asset_ids: &[Uuid],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
         r#"
         INSERT INTO album_asset ("albumId", "assetId")
         SELECT $1, unnest($2::uuid[])
         ON CONFLICT DO NOTHING
+        RETURNING "assetId"
         "#,
     )
     .bind(album_id)
     .bind(asset_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Set `updatedAt` and keep the current thumbnail, filling it from the first new asset.
+pub async fn note_album_assets_added(
+    pool: &PgPool,
+    album_id: Uuid,
+    first_new: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE album SET
+            "updatedAt" = now(),
+            "albumThumbnailAssetId" = COALESCE("albumThumbnailAssetId", $2)
+        WHERE id = $1
+        "#,
+    )
+    .bind(album_id)
+    .bind(first_new)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Replace a thumbnail that no longer belongs to the album.
+pub async fn refresh_album_thumbnail(pool: &PgPool, album_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE album SET "albumThumbnailAssetId" = (
+            SELECT aa."assetId"
+            FROM album_asset aa
+            JOIN asset a ON a.id = aa."assetId"
+            WHERE aa."albumId" = album.id
+            ORDER BY a."fileCreatedAt" DESC
+            LIMIT 1
+        )
+        WHERE id = $1
+          AND "albumThumbnailAssetId" IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM album_asset aa
+            WHERE aa."albumId" = album.id AND aa."assetId" = album."albumThumbnailAssetId"
+          )
+        "#,
+    )
+    .bind(album_id)
     .execute(pool)
     .await?;
     Ok(())
@@ -163,13 +230,14 @@ pub async fn remove_album_assets(
     pool: &PgPool,
     album_id: Uuid,
     asset_ids: &[Uuid],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"DELETE FROM album_asset WHERE "albumId" = $1 AND "assetId" = ANY($2)"#)
-        .bind(album_id)
-        .bind(asset_ids)
-        .execute(pool)
-        .await?;
-    Ok(())
+) -> Result<u64, sqlx::Error> {
+    let result =
+        sqlx::query(r#"DELETE FROM album_asset WHERE "albumId" = $1 AND "assetId" = ANY($2)"#)
+            .bind(album_id)
+            .bind(asset_ids)
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected())
 }
 
 pub async fn album_asset_ids(pool: &PgPool, album_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
@@ -295,6 +363,28 @@ pub async fn list_people(
     )
     .bind(owner_id)
     .bind(min_faces)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_shared_people(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Vec<PersonRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT p."personGroupId" AS id, p."ownerId" AS owner_id, p.name,
+               to_char(p."birthDate", 'YYYY-MM-DD') AS birth_date,
+               p."thumbnailPath" AS thumbnail_path, p."isHidden" AS is_hidden, p."isFavorite" AS is_favorite,
+               p.color, p."faceAssetId" AS face_asset_id, p."updatedAt" AS updated_at, p."createdAt" AS created_at,
+               (SELECT count(*)::bigint FROM asset_face f WHERE f."personGroupId" = p."personGroupId" AND f."deletedAt" IS NULL) AS face_count
+        FROM person p
+        JOIN person_user pu ON pu."personGroupId" = p."personGroupId"
+        WHERE pu."sharedWithId" = $1 AND p."isHidden" = false
+        ORDER BY p.name
+        "#,
+    )
+    .bind(user_id)
     .fetch_all(pool)
     .await
 }
@@ -430,7 +520,7 @@ pub async fn nearest_person(
 pub async fn insert_face(
     pool: &PgPool,
     asset_id: Uuid,
-    person_id: Uuid,
+    person_id: Option<Uuid>,
     width: i32,
     height: i32,
     x1: i32,
@@ -466,6 +556,208 @@ pub async fn insert_face(
         .execute(pool)
         .await?;
     Ok(face_id)
+}
+
+pub async fn unassigned_faces(
+    pool: &PgPool,
+    asset_id: Uuid,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT f.id, s.embedding::text
+        FROM asset_face f
+        JOIN face_search s ON s."faceId" = f.id
+        WHERE f."assetId" = $1
+          AND f."deletedAt" IS NULL
+          AND f."personGroupId" IS NULL
+        "#,
+    )
+    .bind(asset_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn faces_within(
+    pool: &PgPool,
+    owner_id: Uuid,
+    vector: &str,
+    max_distance: f64,
+    limit: i64,
+    taken_at: DateTime<Utc>,
+    exclude: Uuid,
+) -> Result<Vec<(Uuid, Option<Uuid>, f64)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT f.id, f."personGroupId", (s.embedding <=> $2::vector) AS distance
+        FROM face_search s
+        JOIN asset_face f ON f.id = s."faceId"
+        WHERE f."ownerId" = $1
+          AND f."deletedAt" IS NULL
+          AND f.id <> $6
+          AND (s.embedding <=> $2::vector) <= $3
+          AND (
+            f."personGroupId" IS NULL
+            OR NOT EXISTS (
+                SELECT 1 FROM person p
+                WHERE p."personGroupId" = f."personGroupId"
+                  AND p."birthDate" IS NOT NULL
+                  AND p."birthDate" > $5::date
+            )
+          )
+        ORDER BY s.embedding <=> $2::vector
+        LIMIT $4
+        "#,
+    )
+    .bind(owner_id)
+    .bind(vector)
+    .bind(max_distance)
+    .bind(limit)
+    .bind(taken_at)
+    .bind(exclude)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FaceJobRow {
+    pub id: Uuid,
+    pub source_type: String,
+    pub person_group_id: Option<Uuid>,
+    pub embedding: String,
+    pub asset_id: Uuid,
+    pub owner_id: Uuid,
+    pub visibility: String,
+    pub file_created_at: DateTime<Utc>,
+    pub cluster_group_id: Uuid,
+}
+
+pub async fn face_for_recognition(
+    pool: &PgPool,
+    face_id: Uuid,
+) -> Result<Option<FaceJobRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT f.id,
+               f."sourceType"::text AS source_type,
+               f."personGroupId" AS person_group_id,
+               s.embedding::text AS embedding,
+               a.id AS asset_id,
+               a."ownerId" AS owner_id,
+               a.visibility::text AS visibility,
+               a."fileCreatedAt" AS file_created_at,
+               u."clusterGroupId" AS cluster_group_id
+        FROM asset_face f
+        JOIN face_search s ON s."faceId" = f.id
+        JOIN asset a ON a.id = f."assetId"
+        JOIN "user" u ON u.id = a."ownerId"
+        WHERE f.id = $1 AND f."deletedAt" IS NULL
+        "#,
+    )
+    .bind(face_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn search_faces(
+    pool: &PgPool,
+    cluster_group_id: Uuid,
+    vector: &str,
+    max_distance: f64,
+    limit: i64,
+    taken_at: DateTime<Utc>,
+    has_person: bool,
+) -> Result<Vec<(Uuid, Option<Uuid>, f64)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT id, "personGroupId", distance FROM (
+            SELECT f.id,
+                   f."personGroupId",
+                   (s.embedding <=> $2::vector) AS distance
+            FROM asset_face f
+            JOIN asset a ON a.id = f."assetId"
+            JOIN "user" u ON u.id = a."ownerId"
+            JOIN face_search s ON s."faceId" = f.id
+            WHERE u."clusterGroupId" = $1
+              AND a."deletedAt" IS NULL
+              AND f."deletedAt" IS NULL
+              AND ($6::bool = false OR f."personGroupId" IS NOT NULL)
+              AND NOT EXISTS (
+                  SELECT 1 FROM person p
+                  WHERE p."personGroupId" = f."personGroupId"
+                    AND p."birthDate" IS NOT NULL
+                    AND p."birthDate" > $5::date
+              )
+            ORDER BY s.embedding <=> $2::vector
+            LIMIT $4
+        ) matches
+        WHERE distance <= $3
+        "#,
+    )
+    .bind(cluster_group_id)
+    .bind(vector)
+    .bind(max_distance)
+    .bind(limit)
+    .bind(taken_at)
+    .bind(has_person)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn set_person_face(
+    pool: &PgPool,
+    owner_id: Uuid,
+    person_group_id: Uuid,
+    face_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE person SET "faceAssetId" = $3
+        WHERE "ownerId" = $1 AND "personGroupId" = $2 AND "faceAssetId" IS NULL
+        "#,
+    )
+    .bind(owner_id)
+    .bind(person_group_id)
+    .bind(face_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn other_people(
+    pool: &PgPool,
+    viewer: Uuid,
+    person_group_id: Uuid,
+) -> Result<Vec<(Uuid, String, Option<String>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT pu."sharedById", other.name, to_char(other."birthDate", 'YYYY-MM-DD'), pu.role::text
+        FROM person other
+        JOIN person_user pu
+          ON pu."personGroupId" = other."personGroupId"
+         AND pu."sharedById" = other."ownerId"
+         AND pu."sharedWithId" = $1
+        WHERE other."personGroupId" = $2
+        "#,
+    )
+    .bind(viewer)
+    .bind(person_group_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assign_faces(
+    pool: &PgPool,
+    person_id: Uuid,
+    face_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"UPDATE asset_face SET "personGroupId" = $1 WHERE id = ANY($2) AND "personGroupId" IS NULL"#,
+    )
+    .bind(person_id)
+    .bind(face_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -801,53 +1093,348 @@ pub async fn update_memory(
     Ok(())
 }
 
+/// The v3.4.2 memory job. One `memories-state` cursor covers every user, and
+/// the cursor advances even when a single user fails so the next run does not
+/// insert the same day twice.
+pub async fn generate_memories(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let users = crate::list_users(pool).await?;
+    let mut state = crate::system_metadata(pool, "memories-state")
+        .await?
+        .unwrap_or_else(|| serde_json::json!({}));
+    let today = Utc::now().date_naive();
+    let start = today - Duration::days(3);
+    let last = state["lastOnThisDayDate"].as_str().and_then(|value| {
+        let day = value.get(..10).unwrap_or(value);
+        NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+    });
+    for offset in 0..=6 {
+        let target = start + Duration::days(offset);
+        if last.is_some_and(|day| day >= target) {
+            continue;
+        }
+        for user in &users {
+            if let Err(error) = create_on_this_day(pool, user.id, target).await {
+                tracing::error!(%error, user = %user.id, "on this day memory failed");
+            }
+            if let Err(error) = create_birthday_memories(pool, user.id, target).await {
+                tracing::error!(%error, user = %user.id, "birthday memory failed");
+            }
+        }
+        state["lastOnThisDayDate"] = serde_json::json!(format!("{target}T00:00:00.000Z"));
+        crate::set_system_metadata(pool, "memories-state", state.clone()).await?;
+    }
+    cleanup_memories(pool).await
+}
+
 pub async fn ensure_on_this_day(pool: &PgPool, owner_id: Uuid) -> Result<(), sqlx::Error> {
-    let exists: bool = sqlx::query_scalar(
+    let today = Utc::now().date_naive();
+    let start = today - Duration::days(3);
+    for offset in 0..=6 {
+        let target = start + Duration::days(offset);
+        create_on_this_day(pool, owner_id, target).await?;
+        create_birthday_memories(pool, owner_id, target).await?;
+    }
+    cleanup_memories(pool).await
+}
+
+async fn create_on_this_day(
+    pool: &PgPool,
+    owner_id: Uuid,
+    target: NaiveDate,
+) -> Result<(), sqlx::Error> {
+    let years: Vec<i32> = sqlx::query_scalar(
         r#"
-        SELECT EXISTS(
-            SELECT 1 FROM memory
-            WHERE "ownerId" = $1 AND type = 'on_this_day' AND "memoryAt"::date = CURRENT_DATE AND "deletedAt" IS NULL
-        )
+        SELECT DISTINCT EXTRACT(YEAR FROM "localDateTime" AT TIME ZONE 'UTC')::int
+        FROM asset
+        WHERE "ownerId" = $1 AND "deletedAt" IS NULL AND visibility = 'timeline'::asset_visibility_enum
+          AND EXTRACT(MONTH FROM "localDateTime" AT TIME ZONE 'UTC') = $2
+          AND EXTRACT(DAY FROM "localDateTime" AT TIME ZONE 'UTC') = $3
+          AND EXTRACT(YEAR FROM "localDateTime" AT TIME ZONE 'UTC') < $4
         "#,
     )
     .bind(owner_id)
-    .fetch_one(pool)
+    .bind(target.month() as i32)
+    .bind(target.day() as i32)
+    .bind(target.year())
+    .fetch_all(pool)
     .await?;
-    if exists {
-        return Ok(());
+    for year in years {
+        let assets =
+            assets_on_day(pool, owner_id, target.month(), target.day(), year, None).await?;
+        if assets.is_empty() {
+            continue;
+        }
+        let show = day_start(target);
+        let already: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM memory
+                WHERE "ownerId" = $1 AND type = 'on_this_day' AND "deletedAt" IS NULL
+                  AND "showAt"::date = $2 AND (data->>'year')::int = $3
+            )
+            "#,
+        )
+        .bind(owner_id)
+        .bind(target)
+        .bind(year)
+        .fetch_one(pool)
+        .await?;
+        if already {
+            continue;
+        }
+        let memory_at = day_start(
+            NaiveDate::from_ymd_opt(year, target.month(), target.day()).unwrap_or(target),
+        );
+        insert_memory(
+            pool,
+            owner_id,
+            "on_this_day",
+            &serde_json::json!({ "year": year }),
+            memory_at,
+            show,
+            day_end(target),
+            &assets,
+        )
+        .await?;
     }
-    let assets: Vec<Uuid> = sqlx::query_scalar(
+    Ok(())
+}
+
+async fn create_birthday_memories(
+    pool: &PgPool,
+    owner_id: Uuid,
+    target: NaiveDate,
+) -> Result<(), sqlx::Error> {
+    let people: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        r#"
+        SELECT "personGroupId", name, EXTRACT(YEAR FROM "birthDate")::int
+        FROM person
+        WHERE "ownerId" = $1 AND "birthDate" IS NOT NULL
+          AND EXTRACT(MONTH FROM "birthDate") = $2
+          AND EXTRACT(DAY FROM "birthDate") = $3
+        "#,
+    )
+    .bind(owner_id)
+    .bind(target.month() as i32)
+    .bind(target.day() as i32)
+    .fetch_all(pool)
+    .await?;
+    for (person_id, name, birth_year) in people {
+        let mut years: Vec<i32> = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT EXTRACT(YEAR FROM a."localDateTime" AT TIME ZONE 'UTC')::int
+            FROM asset a
+            JOIN asset_face f ON f."assetId" = a.id AND f."personGroupId" = $2 AND f."deletedAt" IS NULL
+            WHERE a."ownerId" = $1 AND a."deletedAt" IS NULL
+              AND a.visibility = 'timeline'::asset_visibility_enum
+              AND EXTRACT(MONTH FROM a."localDateTime" AT TIME ZONE 'UTC') = $3
+              AND EXTRACT(DAY FROM a."localDateTime" AT TIME ZONE 'UTC') = $4
+              AND EXTRACT(YEAR FROM a."localDateTime" AT TIME ZONE 'UTC') < $5
+            "#,
+        )
+        .bind(owner_id)
+        .bind(person_id)
+        .bind(target.month() as i32)
+        .bind(target.day() as i32)
+        .bind(target.year())
+        .fetch_all(pool)
+        .await?;
+        if years.is_empty() {
+            continue;
+        }
+        if years.len() > 25 {
+            use rand::seq::SliceRandom;
+            years.shuffle(&mut rand::thread_rng());
+            years.truncate(25);
+        }
+        years.sort_unstable_by(|left, right| right.cmp(left));
+        let per_year = (25 / years.len()).clamp(1, 5) as i64;
+        let mut assets = Vec::new();
+        for year in &years {
+            assets.extend(
+                assets_on_day_for_person(
+                    pool,
+                    owner_id,
+                    person_id,
+                    target.month(),
+                    target.day(),
+                    *year,
+                    per_year,
+                )
+                .await?,
+            );
+        }
+        if assets.is_empty() {
+            continue;
+        }
+        let show_day = target - Duration::days(3);
+        let already: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM memory
+                WHERE "ownerId" = $1 AND type = 'birthday' AND "deletedAt" IS NULL
+                  AND "showAt"::date = $2 AND data->>'personId' = $3
+            )
+            "#,
+        )
+        .bind(owner_id)
+        .bind(show_day)
+        .bind(person_id.to_string())
+        .fetch_one(pool)
+        .await?;
+        if already {
+            continue;
+        }
+        insert_memory(
+            pool,
+            owner_id,
+            "birthday",
+            &serde_json::json!({
+                "personId": person_id,
+                "personName": name,
+                "year": birth_year,
+            }),
+            day_start(target),
+            day_start(show_day),
+            day_end(target),
+            &assets,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn assets_on_day(
+    pool: &PgPool,
+    owner_id: Uuid,
+    month: u32,
+    day: u32,
+    year: i32,
+    limit: Option<i64>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
         r#"
         SELECT id FROM asset
         WHERE "ownerId" = $1 AND "deletedAt" IS NULL AND visibility = 'timeline'::asset_visibility_enum
-          AND EXTRACT(MONTH FROM "localDateTime" AT TIME ZONE 'UTC') = EXTRACT(MONTH FROM now())
-          AND EXTRACT(DAY FROM "localDateTime" AT TIME ZONE 'UTC') = EXTRACT(DAY FROM now())
-          AND EXTRACT(YEAR FROM "localDateTime" AT TIME ZONE 'UTC') < EXTRACT(YEAR FROM now())
+          AND EXTRACT(MONTH FROM "localDateTime" AT TIME ZONE 'UTC') = $2
+          AND EXTRACT(DAY FROM "localDateTime" AT TIME ZONE 'UTC') = $3
+          AND EXTRACT(YEAR FROM "localDateTime" AT TIME ZONE 'UTC') = $4
         ORDER BY "localDateTime" DESC
-        LIMIT 80
+        LIMIT $5
         "#,
     )
     .bind(owner_id)
+    .bind(month as i32)
+    .bind(day as i32)
+    .bind(year)
+    .bind(limit.unwrap_or(10_000))
     .fetch_all(pool)
-    .await?;
-    if assets.is_empty() {
-        return Ok(());
-    }
+    .await
+}
+
+async fn assets_on_day_for_person(
+    pool: &PgPool,
+    owner_id: Uuid,
+    person_id: Uuid,
+    month: u32,
+    day: u32,
+    year: i32,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT a.id FROM asset a
+        JOIN asset_face f ON f."assetId" = a.id AND f."personGroupId" = $2 AND f."deletedAt" IS NULL
+        WHERE a."ownerId" = $1 AND a."deletedAt" IS NULL
+          AND a.visibility = 'timeline'::asset_visibility_enum
+          AND EXTRACT(MONTH FROM a."localDateTime" AT TIME ZONE 'UTC') = $3
+          AND EXTRACT(DAY FROM a."localDateTime" AT TIME ZONE 'UTC') = $4
+          AND EXTRACT(YEAR FROM a."localDateTime" AT TIME ZONE 'UTC') = $5
+        ORDER BY a."localDateTime" DESC
+        LIMIT $6
+        "#,
+    )
+    .bind(owner_id)
+    .bind(person_id)
+    .bind(month as i32)
+    .bind(day as i32)
+    .bind(year)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_memory(
+    pool: &PgPool,
+    owner_id: Uuid,
+    kind: &str,
+    data: &Value,
+    memory_at: DateTime<Utc>,
+    show_at: DateTime<Utc>,
+    hide_at: DateTime<Utc>,
+    assets: &[Uuid],
+) -> Result<(), sqlx::Error> {
     let id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO memory ("ownerId", type, data, "memoryAt", "showAt", "hideAt")
-        VALUES ($1, 'on_this_day', '{"yearsAgo":1}'::jsonb, now(), now(), now() + interval '1 day')
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
         "#,
     )
     .bind(owner_id)
+    .bind(kind)
+    .bind(data)
+    .bind(memory_at)
+    .bind(show_at)
+    .bind(hide_at)
     .fetch_one(pool)
     .await?;
     sqlx::query(
         r#"INSERT INTO memory_asset ("memoriesId", "assetId") SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING"#,
     )
     .bind(id)
-    .bind(&assets)
+    .bind(assets)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn day_start(date: NaiveDate) -> DateTime<Utc> {
+    date.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
+}
+
+fn day_end(date: NaiveDate) -> DateTime<Utc> {
+    date.and_hms_opt(23, 59, 59).expect("end of day").and_utc()
+}
+
+pub async fn cleanup_memories(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE memory SET "deletedAt" = now()
+        WHERE "deletedAt" IS NULL AND "isSaved" = false AND "hideAt" < now()
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_library_asset_offline(
+    pool: &PgPool,
+    library_id: Uuid,
+    path: &str,
+    offline: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE asset SET "isOffline" = $3
+        WHERE "libraryId" = $1 AND "originalPath" = $2 AND "deletedAt" IS NULL
+        "#,
+    )
+    .bind(library_id)
+    .bind(path)
+    .bind(offline)
     .execute(pool)
     .await?;
     Ok(())
@@ -1249,4 +1836,62 @@ pub async fn sync_json(
         .bind(until)
         .fetch_all(pool)
         .await
+}
+
+pub fn sync_assets_cursor<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres> + 'e,
+    owner_id: Uuid,
+    after: Uuid,
+    until: Uuid,
+) -> impl futures_util::Stream<Item = Result<SyncAsset, sqlx::Error>> + Send + 'e {
+    sqlx::query_as(
+        r#"
+        SELECT id, "updateId" AS update_id, "ownerId" AS owner_id, "originalFileName" AS original_file_name,
+               thumbhash, checksum, "fileCreatedAt" AS file_created_at, "fileModifiedAt" AS file_modified_at,
+               "createdAt" AS created_at, "localDateTime" AS local_date_time, duration, type AS asset_type,
+               "deletedAt" AS deleted_at, "isFavorite" AS is_favorite, visibility::text AS visibility,
+               "livePhotoVideoId" AS live_photo_video_id, "stackId" AS stack_id, "libraryId" AS library_id,
+               width, height, "isEdited" AS is_edited
+        FROM asset
+        WHERE "ownerId" = $1 AND "updateId" > $2 AND "updateId" <= $3
+        ORDER BY "updateId"
+        "#,
+    )
+    .bind(owner_id)
+    .bind(after)
+    .bind(until)
+    .fetch(pool)
+}
+
+pub fn sync_deletes_cursor<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres> + 'e,
+    owner_id: Uuid,
+    after: Uuid,
+    until: Uuid,
+) -> impl futures_util::Stream<Item = Result<(Uuid, Uuid), sqlx::Error>> + Send + 'e {
+    sqlx::query_as(
+        r#"
+        SELECT id, "assetId" FROM asset_audit
+        WHERE "ownerId" = $1 AND id > $2 AND id <= $3
+        ORDER BY id
+        "#,
+    )
+    .bind(owner_id)
+    .bind(after)
+    .bind(until)
+    .fetch(pool)
+}
+
+pub fn sync_json_cursor<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres> + 'e,
+    sql: &'e str,
+    owner_id: Uuid,
+    after: Uuid,
+    until: Uuid,
+) -> impl futures_util::Stream<Item = Result<(Uuid, Value), sqlx::Error>> + Send + 'e {
+    sqlx::query_as(sql)
+        .bind(owner_id)
+        .bind(after)
+        .bind(until)
+        .fetch(pool)
 }

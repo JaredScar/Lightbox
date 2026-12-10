@@ -15,6 +15,7 @@ pub struct Settings {
     pub environment: String,
     pub allow_setup: bool,
     pub job_sweep: bool,
+    pub redis_url: Option<String>,
 }
 
 impl Settings {
@@ -56,8 +57,37 @@ impl Settings {
             environment: env("IMMICH_ENV").unwrap_or_else(|| "production".into()),
             allow_setup: flag(env("IMMICH_ALLOW_SETUP").as_deref(), true),
             job_sweep: flag(env("LIGHTBOX_JOB_SWEEP").as_deref(), true),
+            redis_url: redis_url(&env),
         })
     }
+}
+
+fn redis_url(env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(url) = env("REDIS_URL") {
+        let scheme = url.to_ascii_lowercase();
+        if scheme.starts_with("redis://") || scheme.starts_with("rediss://") {
+            return Some(url);
+        }
+        return None;
+    }
+    let host = env("REDIS_HOSTNAME").unwrap_or_default();
+    if host.is_empty() {
+        return None;
+    }
+    let port = env("REDIS_PORT").unwrap_or_else(|| "6379".into());
+    let db = env("REDIS_DBINDEX").unwrap_or_else(|| "0".into());
+    let username = env("REDIS_USERNAME").unwrap_or_default();
+    let password = env("REDIS_PASSWORD").unwrap_or_default();
+    let mut url = url::Url::parse("redis://localhost").ok()?;
+    if !username.is_empty() || !password.is_empty() {
+        url.set_username(&username).ok()?;
+        url.set_password(Some(&password)).ok()?;
+    }
+    url.set_host(Some(&host)).ok()?;
+    let port: u16 = port.parse().ok()?;
+    url.set_port(Some(port)).ok()?;
+    url.set_path(&format!("/{db}"));
+    Some(url.to_string())
 }
 
 fn database_url(env: &impl Fn(&str) -> Option<String>) -> Result<String, String> {

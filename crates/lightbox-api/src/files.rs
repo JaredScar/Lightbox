@@ -1,5 +1,7 @@
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::http::header::{
@@ -8,7 +10,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 use tokio_util::io::ReaderStream;
 
 use crate::dto::str_at;
@@ -148,6 +150,40 @@ fn etag_matches(header: &str, etag: &str) -> bool {
             .trim_matches('"');
         part == "*" || part == wanted
     })
+}
+
+struct TempRead {
+    file: tokio::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for TempRead {
+    fn drop(&mut self) {
+        let path = self.path.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(path).await;
+        });
+    }
+}
+
+impl AsyncRead for TempRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_read(cx, buf)
+    }
+}
+
+pub async fn temporary_body(path: &Path) -> Result<Body, ApiError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ApiError::not_found("archive"))?;
+    Ok(Body::from_stream(ReaderStream::new(TempRead {
+        file,
+        path: path.to_path_buf(),
+    })))
 }
 
 pub async fn spa(state: &AppState, request: Request<Body>) -> Response {

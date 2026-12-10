@@ -70,6 +70,60 @@ impl MlClient {
         vector_literal(&body["clip"]).context("clip image embedding missing")
     }
 
+    pub async fn ocr(
+        &self,
+        path: &Path,
+        model: &str,
+        min_detection: f32,
+        min_recognition: f32,
+        max_resolution: u32,
+    ) -> anyhow::Result<Vec<OcrBox>> {
+        let entries = json!({
+            "ocr": {
+                "detection": { "modelName": model, "options": { "minScore": min_detection, "maxResolution": max_resolution } },
+                "recognition": { "modelName": model, "options": { "minScore": min_recognition } }
+            }
+        });
+        let body = self.predict(entries, Some(path), None).await?;
+        let ocr = &body["ocr"];
+        let texts = ocr["text"].as_array().cloned().unwrap_or_default();
+        let box_scores = ocr["boxScore"].as_array().cloned().unwrap_or_default();
+        let text_scores = ocr["textScore"].as_array().cloned().unwrap_or_default();
+        let flat = ocr["box"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut boxes = Vec::new();
+        for (index, text) in texts.iter().enumerate() {
+            let start = index * 8;
+            if flat.len() < start + 8 {
+                break;
+            }
+            boxes.push(OcrBox {
+                text: text.as_str().unwrap_or("").to_string(),
+                box_score: box_scores
+                    .get(index)
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32,
+                text_score: text_scores
+                    .get(index)
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32,
+                points: [
+                    flat[start] as f32,
+                    flat[start + 1] as f32,
+                    flat[start + 2] as f32,
+                    flat[start + 3] as f32,
+                    flat[start + 4] as f32,
+                    flat[start + 5] as f32,
+                    flat[start + 6] as f32,
+                    flat[start + 7] as f32,
+                ],
+            });
+        }
+        Ok(boxes)
+    }
+
     pub async fn detect_faces(&self, path: &Path) -> anyhow::Result<FaceDetection> {
         let entries = json!({
             "facial-recognition": {
@@ -126,6 +180,14 @@ impl MlClient {
         }
         serde_json::from_str(&body).context("ml json")
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct OcrBox {
+    pub text: String,
+    pub box_score: f32,
+    pub text_score: f32,
+    pub points: [f32; 8],
 }
 
 #[derive(Debug, Clone)]

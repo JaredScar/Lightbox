@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::Json;
 use axum::Router;
+use bytes::Bytes;
+use futures_util::TryStreamExt;
 use lightbox_db::{
     add_album_assets, add_album_user, add_quota_usage, add_shared_link_assets, admin_exists,
     album_asset_ids, album_by_id, album_role, album_statistics, album_users, asset_by_id,
@@ -14,20 +17,20 @@ use lightbox_db::{
     create_album, create_api_key, create_library, create_partner, create_session,
     create_shared_link, create_stack, create_user, delete_album, delete_api_key, delete_assets,
     delete_checkpoints, delete_library, delete_partner, delete_session, delete_session_by_token,
-    delete_shared_link, delete_stack, delete_user, ensure_on_this_day, find_checksum,
+    delete_shared_link, delete_stack, delete_system_metadata, delete_user, find_checksum,
     hash_password, insert_asset, iso, library_by_id, list_albums, list_api_keys, list_libraries,
-    list_memories, list_partners, list_people, list_sessions, list_shared_links, list_tags,
-    list_users, lock_exif, map_markers, memory_assets, merge_people, metadata_value,
-    people_for_assets, person_by_id, random_bytes, random_token, remove_album_assets,
-    remove_album_user, restore_assets, reverse_geocode, search_assets, session_by_id, set_metadata,
-    set_password, set_pin, set_pin_expires, set_profile_image, set_sync_reset, set_system_metadata,
-    sha256_bytes, share_cookie, shared_link_asset_ids, shared_link_by_id, smart_search,
-    sync_assets, sync_deletes, sync_json, system_metadata, tag_assets, tags_for_assets,
-    timeline_bucket, timeline_buckets, trash_assets, update_album, update_api_key,
-    update_asset_fields, update_library, update_memory, update_partner, update_person,
-    update_user_profile, upsert_checkpoint, upsert_tag, usage_totals, user_by_email, user_by_id,
-    user_by_oauth, user_count, verify_password, version_history, AssetSearch, AssetWrite, NewAsset,
-    NewSession, NewUser, TimelineFilter,
+    list_memories, list_partners, list_people, list_sessions, list_shared_links,
+    list_shared_people, list_tags, list_users, lock_exif, map_markers, memory_assets, merge_people,
+    metadata_value, people_for_assets, person_by_id, random_bytes, random_token,
+    remove_album_assets, remove_album_user, restore_assets, reverse_geocode, search_assets,
+    session_by_id, set_metadata, set_password, set_pin, set_pin_expires, set_profile_image,
+    set_sync_reset, set_system_metadata, sha256_bytes, share_cookie, shared_link_asset_ids,
+    shared_link_by_id, smart_search, sync_assets_cursor, sync_deletes_cursor, sync_json_cursor,
+    system_metadata, tag_assets, tags_for_assets, timeline_bucket, timeline_buckets, trash_assets,
+    update_album, update_api_key, update_asset_fields, update_library, update_memory,
+    update_partner, update_person, update_user_profile, upsert_checkpoint, upsert_tag,
+    usage_totals, user_by_email, user_by_id, user_by_oauth, user_count, verify_password,
+    version_history, AssetSearch, AssetWrite, NewAsset, NewSession, NewUser, TimelineFilter,
 };
 use lightbox_jobs::{Job, ALL_QUEUES};
 use lightbox_media::{
@@ -36,6 +39,7 @@ use lightbox_media::{
 };
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::auth::{self, AuthUser};
@@ -76,23 +80,41 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/auth/session/lock", post(lock_session))
         .route("/auth/session/unlock", post(unlock_session))
-        .route("/sessions", get(list_session).post(create_session_route))
-        .route("/sessions/{id}", delete(delete_session_route))
+        .route(
+            "/sessions",
+            get(list_session)
+                .post(create_session_route)
+                .delete(crate::extra::sessions_delete),
+        )
+        .route(
+            "/sessions/{id}",
+            put(crate::extra::session_put).delete(delete_session_route),
+        )
         .route("/api-keys", get(list_keys).post(create_key))
-        .route("/api-keys/{id}", put(update_key).delete(delete_key))
+        .route(
+            "/api-keys/{id}",
+            get(crate::extra::key_get)
+                .put(update_key)
+                .delete(delete_key),
+        )
         .route("/users", get(list_user))
         .route("/users/me", get(me).put(update_me))
         .route("/users/me/preferences", get(get_prefs).put(put_prefs))
         .route(
             "/users/me/onboarding",
-            get(get_onboarding).put(put_onboarding),
+            get(get_onboarding)
+                .put(put_onboarding)
+                .delete(crate::extra::onboarding_delete),
         )
         .route(
             "/users/me/profile-image",
             post(upload_profile).delete(delete_profile),
         )
         .route("/users/{id}", get(get_user))
-        .route("/admin/users", post(admin_create_user))
+        .route(
+            "/admin/users",
+            get(crate::extra::admin_users).post(admin_create_user),
+        )
         .route(
             "/admin/users/{id}",
             get(admin_get_user)
@@ -134,10 +156,23 @@ pub fn api_router() -> Router<AppState> {
         .route("/partners", get(partners).post(create_partner_route))
         .route(
             "/partners/{id}",
-            put(update_partner_route).delete(delete_partner_route),
+            post(create_partner_deprecated)
+                .put(update_partner_route)
+                .delete(delete_partner_route),
         )
-        .route("/people", get(people))
-        .route("/people/{id}", get(get_person).put(update_person_route))
+        .route(
+            "/people",
+            get(people)
+                .post(crate::extra::person_create)
+                .put(crate::extra::people_update)
+                .delete(crate::extra::people_delete),
+        )
+        .route(
+            "/people/{id}",
+            get(get_person)
+                .put(update_person_route)
+                .delete(crate::extra::person_delete),
+        )
         .route("/people/{id}/merge", post(merge_person_route))
         .route("/people/{id}/thumbnail", get(person_thumb))
         .route("/search/metadata", post(search_metadata))
@@ -145,13 +180,26 @@ pub fn api_router() -> Router<AppState> {
         .route("/search/explore", get(search_explore))
         .route("/map/markers", get(markers))
         .route("/map/reverse-geocode", get(geocode))
-        .route("/memories", get(memories))
-        .route("/memories/{id}", put(update_memory_route))
+        .route("/memories", get(memories).post(crate::extra::memory_create))
+        .route(
+            "/memories/{id}",
+            get(crate::extra::memory_get)
+                .put(update_memory_route)
+                .delete(crate::extra::memory_delete),
+        )
         .route("/shared-links", get(links).post(create_link))
         .route("/shared-links/me", get(link_me))
         .route("/shared-links/me/login", post(link_login))
-        .route("/shared-links/{id}", get(get_link).delete(delete_link))
-        .route("/shared-links/{id}/assets", put(link_assets))
+        .route(
+            "/shared-links/{id}",
+            get(get_link)
+                .patch(crate::extra::shared_link_patch)
+                .delete(delete_link),
+        )
+        .route(
+            "/shared-links/{id}/assets",
+            put(link_assets).delete(crate::extra::shared_link_assets_delete),
+        )
         .route("/sync/stream", post(sync_stream))
         .route(
             "/sync/ack",
@@ -162,7 +210,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/jobs", get(jobs).post(run_job))
         .route("/jobs/{name}", put(job_command))
         .route("/queues/{name}", get(queue_get).put(queue_put))
-        .route("/queues/{name}/jobs", delete(queue_clear))
+        .route(
+            "/queues/{name}/jobs",
+            get(crate::extra::queue_jobs).delete(queue_clear),
+        )
         .route("/libraries", get(libraries).post(create_library_route))
         .route(
             "/libraries/{id}",
@@ -171,10 +222,23 @@ pub fn api_router() -> Router<AppState> {
                 .delete(delete_library_route),
         )
         .route("/libraries/{id}/scan", post(scan_library))
-        .route("/tags", get(tags).post(create_tag))
-        .route("/tags/{id}/assets", put(tag_add))
-        .route("/stacks", post(create_stack_route))
-        .route("/stacks/{id}", delete(delete_stack_route))
+        .route("/tags", get(tags).post(create_tag).put(upsert_tags))
+        .route(
+            "/tags/{id}/assets",
+            put(tag_add).delete(crate::extra::tag_assets_delete),
+        )
+        .route(
+            "/stacks",
+            get(crate::extra::stacks_list)
+                .post(create_stack_route)
+                .delete(crate::extra::stacks_delete_all),
+        )
+        .route(
+            "/stacks/{id}",
+            get(crate::extra::stack_get)
+                .put(crate::extra::stack_put)
+                .delete(delete_stack_route),
+        )
         .route("/trash/empty", post(empty_trash))
         .route("/trash/restore", post(restore_trash))
         .route("/trash/restore/assets", post(restore_trash))
@@ -185,6 +249,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/oauth/unlink", post(oauth_unlink))
         .route("/oauth/backchannel-logout", post(oauth_backchannel))
         .route("/system-metadata/{key}", get(get_meta).put(put_meta))
+        .merge(crate::extra::router())
         .fallback(api_missing)
 }
 
@@ -192,8 +257,26 @@ pub async fn well_known() -> Json<Value> {
     Json(json!({ "api": { "endpoint": "/api" } }))
 }
 
-pub async fn webauthn() -> Response {
-    ApiError::not_found("passkeys are disabled").into_response()
+pub async fn webauthn(State(state): State<AppState>) -> Response {
+    let config = state.config().await;
+    let enabled = dto::bool_at(&config, &["passkey", "enabled"], false);
+    let domain = dto::str_at(&config, &["passkey", "domain"]);
+    if !enabled || domain.is_empty() {
+        return ApiError::not_found("passkeys are disabled").into_response();
+    }
+    let mut origins = Vec::new();
+    for value in std::iter::once(domain).chain(
+        config["passkey"]["additionalDomains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str().map(str::to_string)),
+    ) {
+        if let Ok(url) = url::Url::parse(&value) {
+            origins.push(url.origin().ascii_serialization());
+        }
+    }
+    Json(json!({ "origins": origins })).into_response()
 }
 
 pub async fn favicon() -> StatusCode {
@@ -217,18 +300,28 @@ async fn ping() -> Json<Value> {
 }
 
 fn version_body() -> Value {
-    json!({ "major": 3, "minor": 4, "patch": 2, "prerelease": null, "featureLevel": 1 })
+    json!({ "major": 3, "minor": 4, "patch": 2, "prerelease": null, "featureLevel": 2 })
 }
 
 async fn version() -> Json<Value> {
     Json(version_body())
 }
 
-async fn about() -> Json<Value> {
+async fn about(State(state): State<AppState>) -> Json<Value> {
+    let licensed = system_metadata(&state.pool, "license")
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|value| {
+            value
+                .get("licenseKey")
+                .and_then(|key| key.as_str())
+                .is_some()
+        });
     Json(json!({
         "version": "3.4.2",
         "versionUrl": "https://github.com/immich-app/immich/releases/tag/v3.4.2",
-        "licensed": false,
+        "licensed": licensed,
         "repository": "lightbox",
         "sourceRef": "v3.4.2",
         "ffmpeg": lightbox_media::tool_version("ffmpeg", &["-version"]),
@@ -244,7 +337,7 @@ async fn features(State(state): State<AppState>) -> Json<Value> {
         "configFile": false,
         "facialRecognition": dto::bool_at(&config, &["machineLearning", "facialRecognition", "enabled"], true),
         "map": dto::bool_at(&config, &["map", "enabled"], true),
-        "backups": dto::bool_at(&config, &["backup", "database", "enabled"], true),
+        "backups": dto::bool_at(&config, &["backup", "beta"], false),
         "trash": dto::bool_at(&config, &["trash", "enabled"], true),
         "reverseGeocoding": dto::bool_at(&config, &["reverseGeocoding", "enabled"], true),
         "importFaces": dto::bool_at(&config, &["metadata", "faces", "import"], false),
@@ -255,6 +348,7 @@ async fn features(State(state): State<AppState>) -> Json<Value> {
         "search": true,
         "email": dto::bool_at(&config, &["notifications", "smtp", "enabled"], false),
         "ocr": dto::bool_at(&config, &["machineLearning", "ocr", "enabled"], true),
+        "passkey": dto::bool_at(&config, &["passkey", "enabled"], false),
         "realtimeTranscoding": dto::bool_at(&config, &["ffmpeg", "realtime", "enabled"], false),
     }))
 }
@@ -268,17 +362,17 @@ async fn server_config(State(state): State<AppState>) -> Result<Json<Value>, Api
     let initialized = admin_exists(&state.pool).await.map_err(crate::error::db)?;
     Ok(Json(json!({
         "oauthButtonText": dto::str_at(&config, &["oauth", "buttonText"]),
-        "oauthAccountManagementUrl": "",
         "loginPageMessage": dto::str_at(&config, &["server", "loginPageMessage"]),
         "trashDays": dto::i64_at(&config, &["trash", "days"], 30),
         "userDeleteDelay": dto::i64_at(&config, &["user", "deleteDelay"], 7),
         "isInitialized": initialized,
         "isOnboarded": onboarded.get("isOnboarded").and_then(|v| v.as_bool()).unwrap_or(false),
         "externalDomain": dto::str_at(&config, &["server", "externalDomain"]),
-        "publicUsers": false,
+        "publicUsers": dto::bool_at(&config, &["server", "publicUsers"], true),
+        "oauthAccountManagementUrl": dto::str_at(&config, &["oauth", "accountManagementUrl"]),
         "mapDarkStyleUrl": dto::str_at(&config, &["map", "darkStyle"]),
         "mapLightStyleUrl": dto::str_at(&config, &["map", "lightStyle"]),
-        "maintenanceMode": false,
+        "maintenanceMode": state.maintenance.status()["active"].as_bool().unwrap_or(false),
         "minFaces": dto::i64_at(&config, &["machineLearning", "facialRecognition", "minFaces"], 3),
     })))
 }
@@ -419,11 +513,30 @@ async fn get_license(
         .ok_or_else(|| ApiError::not_found("license"))
 }
 
-async fn put_license(auth: AuthUser) -> Result<Json<Value>, ApiError> {
+async fn put_license(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
-    Err(ApiError::bad_request(
-        "Lightbox does not activate Immich license keys",
-    ))
+    let license_key = text(&body, "licenseKey")?;
+    let activation_key = text(&body, "activationKey")?;
+    if !crate::license::server_license_valid(
+        &license_key,
+        &activation_key,
+        state.settings.environment == "production",
+    ) {
+        return Err(ApiError::bad_request("Invalid license key"));
+    }
+    let stored = json!({
+        "licenseKey": license_key,
+        "activationKey": activation_key,
+        "activatedAt": iso(chrono::Utc::now()),
+    });
+    set_system_metadata(&state.pool, "license", stored.clone())
+        .await
+        .map_err(crate::error::db)?;
+    Ok(Json(stored))
 }
 
 async fn delete_license(
@@ -431,20 +544,124 @@ async fn delete_license(
     auth: AuthUser,
 ) -> Result<StatusCode, ApiError> {
     auth.require_admin()?;
-    set_system_metadata(&state.pool, "license", Value::Null)
+    delete_system_metadata(&state.pool, "license")
         .await
         .map_err(crate::error::db)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn version_check() -> Json<Value> {
-    Json(json!({
-        "isAvailable": false,
-        "checkedAt": iso(chrono::Utc::now()),
+async fn version_check(State(state): State<AppState>) -> Json<Value> {
+    Json(refresh_version(&state.pool, &state.config().await).await)
+}
+
+pub(crate) async fn refresh_version(pool: &sqlx::PgPool, config: &Value) -> Value {
+    if !dto::bool_at(config, &["newVersionCheck", "enabled"], true) {
+        return version_status(None);
+    }
+    let cached = system_metadata(pool, "server.versionCheck")
+        .await
+        .ok()
+        .flatten();
+    if let Some(cached) = cached.as_ref() {
+        if let Some(checked) = cached["checkedAt"].as_str() {
+            if let Ok(when) = chrono::DateTime::parse_from_rfc3339(checked) {
+                if chrono::Utc::now().signed_duration_since(when).num_seconds() < 50 {
+                    return version_status(Some(cached));
+                }
+            }
+        }
+    }
+    let channel = dto::str_at(config, &["newVersionCheck", "channel"]);
+    let url = if channel == "releaseCandidate" {
+        "https://version.immich.cloud/version?channel=rc"
+    } else {
+        "https://version.immich.cloud/version?channel=stable"
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok();
+    if let Some(client) = client {
+        if let Ok(response) = client.get(url).send().await {
+            if let Ok(body) = response.json::<Value>().await {
+                let release = body["version"].as_str().unwrap_or("").to_string();
+                if !release.is_empty() {
+                    let meta = json!({
+                        "checkedAt": iso(chrono::Utc::now()),
+                        "releaseVersion": release,
+                    });
+                    let _ = set_system_metadata(pool, "server.versionCheck", meta.clone()).await;
+                    return version_status(Some(&meta));
+                }
+            }
+        }
+    }
+    version_status(cached.as_ref())
+}
+
+fn version_status(meta: Option<&Value>) -> Value {
+    let release = meta
+        .and_then(|item| item["releaseVersion"].as_str())
+        .unwrap_or("v3.4.2");
+    let checked = meta
+        .and_then(|item| item["checkedAt"].as_str())
+        .unwrap_or("");
+    json!({
+        "isAvailable": release_is_newer(release),
+        "checkedAt": if checked.is_empty() { Value::Null } else { json!(checked) },
         "serverVersion": version_body(),
-        "releaseVersion": version_body(),
-        "type": null,
-    }))
+        "releaseVersion": semver_json(release),
+        "type": release_diff(release),
+    })
+}
+
+pub(crate) fn release_is_newer(release: &str) -> bool {
+    semver_parts(release)
+        .map(|parts| parts > (3, 4, 2))
+        .unwrap_or(false)
+}
+
+fn semver_parts(release: &str) -> Option<(u64, u64, u64)> {
+    let text = release.trim().trim_start_matches('v');
+    let numbers = text.split('-').next().unwrap_or(text);
+    let mut parts = numbers.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next().unwrap_or("0").parse().ok()?,
+        parts.next().unwrap_or("0").parse().ok()?,
+    ))
+}
+
+fn semver_json(release: &str) -> Value {
+    let (major, minor, patch) = semver_parts(release).unwrap_or((3, 4, 2));
+    let pre = release
+        .trim()
+        .trim_start_matches('v')
+        .split_once('-')
+        .map(|(_, pre)| pre);
+    json!({
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "prerelease": pre,
+    })
+}
+
+fn release_diff(release: &str) -> Value {
+    let Some((major, minor, patch)) = semver_parts(release) else {
+        return Value::Null;
+    };
+    if (major, minor, patch) <= (3, 4, 2) {
+        return Value::Null;
+    }
+    let kind = if major > 3 {
+        "major"
+    } else if minor > 4 {
+        "minor"
+    } else {
+        "patch"
+    };
+    json!(kind)
 }
 
 async fn login(
@@ -465,7 +682,7 @@ async fn login(
     if user.password.is_none() {
         return Err(ApiError::unauthorized());
     }
-    session_response(&state, &headers, &user, "password").await
+    session_response(&state, &headers, &user, "password", None, None).await
 }
 
 async fn signup(
@@ -496,18 +713,31 @@ async fn signup(
     )
     .await
     .map_err(crate::error::db)?;
-    session_response(&state, &headers, &user, "password").await
+    let mailed = user.email.clone();
+    let greeted = user.name.clone();
+    let config = state.config().await;
+    let (text_body, html) = crate::mail::welcome(&config, &greeted, &mailed, Some(&password));
+    crate::mail::spawn_configured(
+        config,
+        mailed.clone(),
+        "Welcome to Immich".to_string(),
+        text_body,
+        html,
+    );
+    session_response(&state, &headers, &user, "password", None, None).await
 }
 
-async fn session_response(
+pub(crate) async fn session_response(
     state: &AppState,
     headers: &HeaderMap,
     user: &lightbox_db::UserRecord,
     auth_type: &str,
+    oauth_sid: Option<&str>,
+    oauth_token: Option<&str>,
 ) -> Result<Response, ApiError> {
     let token = random_token();
     let (device_type, device_os, app_version) = auth::device(headers);
-    create_session(
+    let session = create_session(
         state.pool(),
         NewSession {
             user_id: user.id,
@@ -519,6 +749,11 @@ async fn session_response(
     )
     .await
     .map_err(crate::error::db)?;
+    if oauth_sid.is_some() || oauth_token.is_some() {
+        lightbox_db::set_session_oauth(&state.pool, session.id, oauth_sid, oauth_token)
+            .await
+            .map_err(crate::error::db)?;
+    }
     let onboarded = metadata_value(&state.pool, user.id, "onboarding")
         .await
         .map_err(crate::error::db)?;
@@ -904,7 +1139,12 @@ async fn me(auth: AuthUser) -> Json<Value> {
 
 async fn list_user(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
     auth.require("user.read")?;
-    let users = list_users(&state.pool).await.map_err(crate::error::db)?;
+    let config = state.config().await;
+    let users = if auth.user.is_admin || dto::bool_at(&config, &["server", "publicUsers"], true) {
+        list_users(&state.pool).await.map_err(crate::error::db)?
+    } else {
+        vec![auth.user.clone()]
+    };
     Ok(Json(Value::Array(
         users.iter().map(dto::user_public).collect(),
     )))
@@ -968,6 +1208,7 @@ async fn admin_create_user(
     auth.require_admin()?;
     let email = text(&body, "email")?;
     let password = text(&body, "password")?;
+    let password_plain = password.clone();
     let name = body["name"].as_str().unwrap_or(&email).to_string();
     let user = create_user(
         &state.pool,
@@ -989,6 +1230,17 @@ async fn admin_create_user(
     )
     .await
     .map_err(crate::error::db)?;
+    let mailed = user.email.clone();
+    let greeted = user.name.clone();
+    let config = state.config().await;
+    let (text_body, html) = crate::mail::welcome(&config, &greeted, &mailed, Some(&password_plain));
+    crate::mail::spawn_configured(
+        config,
+        mailed.clone(),
+        "Welcome to Immich".to_string(),
+        text_body,
+        html,
+    );
     Ok((StatusCode::CREATED, Json(dto::user_admin(&user))))
 }
 
@@ -1118,7 +1370,7 @@ async fn put_onboarding(
     Ok(Json(body))
 }
 
-async fn upload_profile(
+pub(crate) async fn upload_profile(
     State(state): State<AppState>,
     auth: AuthUser,
     mut multipart: Multipart,
@@ -1178,9 +1430,14 @@ async fn upload(
         auth.require("asset.upload")?;
     }
     let mut form = HashMap::new();
-    let mut bytes = None;
     let mut file_name = String::from("asset");
-    let mut sidecar = None;
+    let mut incoming: Option<(PathBuf, [u8; 20], u64)> = None;
+    let mut sidecar_temp: Option<PathBuf> = None;
+    let incoming_dir = state
+        .settings
+        .media_location
+        .join("upload")
+        .join(".incoming");
     while let Some(field) = multipart
         .next_field()
         .await
@@ -1189,30 +1446,30 @@ async fn upload(
         let name = field.name().unwrap_or("").to_string();
         if name == "assetData" || name == "sidecarData" {
             let original = field.file_name().unwrap_or("asset").to_string();
-            let data = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            let dest = incoming_dir.join(Uuid::new_v4().to_string());
+            let (checksum, size) = stream_to_file(field, &dest).await?;
             if name == "assetData" {
                 file_name = sanitize_filename(&original);
-                bytes = Some(data);
+                incoming = Some((dest, checksum, size));
             } else {
-                sidecar = Some(data);
+                sidecar_temp = Some(dest);
             }
         } else {
             let text = field.text().await.unwrap_or_default();
             form.insert(name, text);
         }
     }
-    let bytes = bytes.ok_or_else(|| ApiError::bad_request("assetData is required"))?;
-    let mut hasher = Sha1::new();
-    hasher.update(&bytes);
-    let checksum: [u8; 20] = hasher.finalize().into();
+    let (temp, checksum, size) =
+        incoming.ok_or_else(|| ApiError::bad_request("assetData is required"))?;
     if let Some(header) = headers
         .get("x-immich-checksum")
         .and_then(|v| v.to_str().ok())
     {
         if decode_checksum(header).as_deref() != Some(checksum.as_slice()) {
+            let _ = tokio::fs::remove_file(&temp).await;
+            if let Some(side) = sidecar_temp {
+                let _ = tokio::fs::remove_file(side).await;
+            }
             return Err(ApiError::bad_request("checksum does not match"));
         }
     }
@@ -1221,7 +1478,8 @@ async fn upload(
         .map_err(crate::error::db)?
         .ok_or_else(ApiError::unauthorized)?;
     if let Some(limit) = user.quota_size_in_bytes {
-        if user.quota_usage_in_bytes.saturating_add(bytes.len() as i64) > limit {
+        if user.quota_usage_in_bytes.saturating_add(size as i64) > limit {
+            let _ = tokio::fs::remove_file(&temp).await;
             return Err(ApiError::bad_request("quota exceeded"));
         }
     }
@@ -1229,6 +1487,10 @@ async fn upload(
         .await
         .map_err(crate::error::db)?
     {
+        let _ = tokio::fs::remove_file(&temp).await;
+        if let Some(side) = sidecar_temp {
+            let _ = tokio::fs::remove_file(side).await;
+        }
         return Ok((
             StatusCode::OK,
             Json(json!({"id": id, "status": "duplicate"})),
@@ -1246,7 +1508,7 @@ async fn upload(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.to_string()))?;
     }
-    tokio::fs::write(&path, &bytes)
+    tokio::fs::rename(&temp, &path)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let now = chrono::Utc::now();
@@ -1293,12 +1555,12 @@ async fn upload(
                 .into_response())
         }
         AssetWrite::Created(id) => {
-            add_quota_usage(&state.pool, auth.user.id, bytes.len() as i64)
+            add_quota_usage(&state.pool, auth.user.id, size as i64)
                 .await
                 .map_err(crate::error::db)?;
-            if let Some(sidecar) = sidecar {
+            if let Some(sidecar) = sidecar_temp {
                 let side = path.with_extension("xmp");
-                let _ = tokio::fs::write(&side, &sidecar).await;
+                let _ = tokio::fs::rename(&sidecar, &side).await;
                 let _ = lightbox_db::upsert_asset_file(
                     &state.pool,
                     id,
@@ -1311,6 +1573,19 @@ async fn upload(
             state
                 .jobs
                 .enqueue(Job::new(lightbox_jobs::METADATA, "AssetExtractMetadata").asset(id));
+            if let Ok(workflows) =
+                lightbox_db::workflows_for_trigger(&state.pool, auth.user.id, "AssetCreate").await
+            {
+                for workflow_id in workflows {
+                    state.jobs.enqueue(
+                        Job::new(lightbox_jobs::WORKFLOW, "WorkflowAssetTrigger")
+                            .asset(id)
+                            .with_data(
+                                json!({"workflowId": workflow_id, "trigger": "AssetCreate"}),
+                            ),
+                    );
+                }
+            }
             let _ = state
                 .hub
                 .emit_user(
@@ -2011,9 +2286,10 @@ async fn album_add(
 ) -> Result<Json<Value>, ApiError> {
     require_album(&state, &auth, id, true).await?;
     let ids = uuids(&body["ids"]);
-    add_album_assets(&state.pool, id, &ids)
+    let added = add_album_assets(&state.pool, id, &ids)
         .await
         .map_err(crate::error::db)?;
+    crate::album_notify::assets_added(&state, auth.user.id, id, &added).await;
     Ok(Json(Value::Array(
         ids.into_iter()
             .map(|id| json!({"id": id, "success": true}))
@@ -2029,9 +2305,10 @@ async fn album_remove(
 ) -> Result<Json<Value>, ApiError> {
     require_album(&state, &auth, id, true).await?;
     let ids = uuids(&body["ids"]);
-    remove_album_assets(&state.pool, id, &ids)
+    let removed = remove_album_assets(&state.pool, id, &ids)
         .await
         .map_err(crate::error::db)?;
+    crate::album_notify::assets_removed(&state, id, removed).await;
     Ok(Json(Value::Array(
         ids.into_iter()
             .map(|id| json!({"id": id, "success": true}))
@@ -2053,6 +2330,7 @@ async fn album_add_users(
     {
         return Err(ApiError::forbidden("album owner required"));
     }
+    let mut added = Vec::new();
     for user in body["albumUsers"].as_array().cloned().unwrap_or_default() {
         if let Some(user_id) = user["userId"]
             .as_str()
@@ -2062,12 +2340,17 @@ async fn album_add_users(
             add_album_user(&state.pool, id, user_id, role)
                 .await
                 .map_err(crate::error::db)?;
+            added.push(user_id);
         }
     }
     let album = album_by_id(&state.pool, id)
         .await
         .map_err(crate::error::db)?
         .expect("album");
+    let owner_name = auth.user.name.clone();
+    for user_id in added {
+        crate::album_notify::invite(&state, id, user_id, &owner_name).await;
+    }
     Ok(Json(album_body(&state, &album).await?))
 }
 
@@ -2184,6 +2467,23 @@ async fn create_partner_route(
     Ok((StatusCode::CREATED, Json(body)))
 }
 
+async fn create_partner_deprecated(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    create_partner(&state.pool, auth.user.id, id)
+        .await
+        .map_err(crate::error::db)?;
+    let user = user_by_id(&state.pool, id)
+        .await
+        .map_err(crate::error::db)?
+        .ok_or_else(|| ApiError::not_found("user"))?;
+    let mut body = dto::user_public(&user);
+    body["inTimeline"] = json!(false);
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
 async fn update_partner_route(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -2225,12 +2525,76 @@ async fn people(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Va
         &["machineLearning", "facialRecognition", "minFaces"],
         3,
     );
-    let rows = list_people(&state.pool, auth.user.id, min_faces)
+    let mut rows = list_people(&state.pool, auth.user.id, min_faces)
         .await
         .map_err(crate::error::db)?;
+    for person in list_shared_people(&state.pool, auth.user.id)
+        .await
+        .map_err(crate::error::db)?
+    {
+        if !rows.iter().any(|row| row.id == person.id) {
+            rows.push(person);
+        }
+    }
+    let mut people = Vec::new();
+    for person in &rows {
+        people.push(person_response(&state.pool, auth.user.id, person).await?);
+    }
     Ok(Json(
-        json!({"people": rows.iter().map(dto::person_json).collect::<Vec<_>>(), "total": rows.len()}),
+        json!({"people": people, "total": people.len(), "hidden": 0, "hasNextPage": false}),
     ))
+}
+
+pub(crate) async fn person_response(
+    pool: &sqlx::PgPool,
+    viewer: Uuid,
+    person: &lightbox_db::PersonRow,
+) -> Result<Value, ApiError> {
+    let mut body = dto::person_json(person);
+    let shares = lightbox_db::person_shares(pool, person.id)
+        .await
+        .map_err(crate::error::db)?;
+    let others = lightbox_db::other_people(pool, viewer, person.id)
+        .await
+        .map_err(crate::error::db)?;
+    body["otherPeople"] = Value::Array(
+        others
+            .into_iter()
+            .map(|(shared_by, name, birth_date, role)| {
+                json!({
+                    "sharedById": shared_by,
+                    "name": name,
+                    "birthDate": birth_date,
+                    "role": role,
+                })
+            })
+            .collect(),
+    );
+    if shares.is_empty() {
+        return Ok(body);
+    }
+    let users = list_users(pool).await.map_err(crate::error::db)?;
+    let mut shared_by = Vec::new();
+    let mut shared_with = Vec::new();
+    for (by, with, role) in shares {
+        if with == viewer {
+            if let Some(user) = users.iter().find(|user| user.id == by) {
+                let mut value = dto::user_public(user);
+                value["role"] = json!(role);
+                shared_by.push(value);
+            }
+        }
+        if by == viewer {
+            if let Some(user) = users.iter().find(|user| user.id == with) {
+                let mut value = dto::user_public(user);
+                value["role"] = json!(role);
+                shared_with.push(value);
+            }
+        }
+    }
+    body["sharedBy"] = Value::Array(shared_by);
+    body["sharedWith"] = Value::Array(shared_with);
+    Ok(body)
 }
 
 async fn get_person(
@@ -2240,9 +2604,19 @@ async fn get_person(
 ) -> Result<Json<Value>, ApiError> {
     let person = person_by_id(&state.pool, auth.user.id, id)
         .await
-        .map_err(crate::error::db)?
-        .ok_or_else(|| ApiError::not_found("person"))?;
-    Ok(Json(dto::person_json(&person)))
+        .map_err(crate::error::db)?;
+    let person = match person {
+        Some(person) => person,
+        None => list_shared_people(&state.pool, auth.user.id)
+            .await
+            .map_err(crate::error::db)?
+            .into_iter()
+            .find(|person| person.id == id)
+            .ok_or_else(|| ApiError::not_found("person"))?,
+    };
+    Ok(Json(
+        person_response(&state.pool, auth.user.id, &person).await?,
+    ))
 }
 
 async fn update_person_route(
@@ -2278,7 +2652,9 @@ async fn update_person_route(
         .await
         .map_err(crate::error::db)?
         .ok_or_else(|| ApiError::not_found("person"))?;
-    Ok(Json(dto::person_json(&person)))
+    Ok(Json(
+        person_response(&state.pool, auth.user.id, &person).await?,
+    ))
 }
 
 async fn merge_person_route(
@@ -2299,7 +2675,9 @@ async fn merge_person_route(
         .await
         .map_err(crate::error::db)?
         .ok_or_else(|| ApiError::not_found("person"))?;
-    Ok(Json(dto::person_json(&person)))
+    Ok(Json(
+        person_response(&state.pool, auth.user.id, &person).await?,
+    ))
 }
 
 async fn person_thumb(
@@ -2446,7 +2824,6 @@ async fn geocode(
 }
 
 async fn memories(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
-    let _ = ensure_on_this_day(&state.pool, auth.user.id).await;
     let rows = list_memories(&state.pool, auth.user.id)
         .await
         .map_err(crate::error::db)?;
@@ -2641,7 +3018,7 @@ async fn link_me(State(state): State<AppState>, auth: AuthUser) -> Result<Json<V
     Ok(Json(body))
 }
 
-async fn link_login(
+pub(crate) async fn link_login(
     State(_state): State<AppState>,
     headers: HeaderMap,
     auth: AuthUser,
@@ -2704,16 +3081,32 @@ async fn sync_stream(
     for (kind, ack) in stored {
         map.insert(kind, ack);
     }
-    let mut lines = String::new();
     let types = strings(&body["types"]);
+    let user_id = auth.user.id;
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(error) = write_sync(&state, user_id, &map, now, &types, &tx).await {
+            tracing::warn!(error = ?error, "sync stream stopped");
+        }
+    });
+    Ok(jsonl_stream(rx))
+}
+
+async fn write_sync(
+    state: &AppState,
+    user_id: Uuid,
+    map: &HashMap<String, String>,
+    now: Uuid,
+    types: &[String],
+    tx: &tokio::sync::mpsc::Sender<String>,
+) -> Result<(), ApiError> {
     for kind in types {
         match kind.as_str() {
             "AssetsV2" => {
                 let after = dto::ack_id(map.get("AssetV2").map(String::as_str).unwrap_or(""));
-                for asset in sync_assets(&state.pool, auth.user.id, after, now)
-                    .await
-                    .map_err(crate::error::db)?
-                {
+                let mut rows = sync_assets_cursor(&state.pool, user_id, after, now);
+                while let Some(asset) = rows.try_next().await.map_err(crate::error::db)? {
                     let data = json!({
                         "id": asset.id, "ownerId": asset.owner_id, "originalFileName": asset.original_file_name,
                         "thumbhash": asset.thumbhash.as_deref().map(lightbox_media::encode_b64),
@@ -2725,114 +3118,110 @@ async fn sync_stream(
                         "livePhotoVideoId": asset.live_photo_video_id, "stackId": asset.stack_id,
                         "libraryId": asset.library_id, "width": asset.width, "height": asset.height, "isEdited": asset.is_edited,
                     });
-                    lines.push_str(&json_line(
-                        "AssetV2",
-                        data,
-                        &dto::ack("AssetV2", asset.update_id),
-                    ));
+                    if tx
+                        .send(json_line(
+                            "AssetV2",
+                            data,
+                            &dto::ack("AssetV2", asset.update_id),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
                 }
                 let after_delete =
                     dto::ack_id(map.get("AssetDeleteV1").map(String::as_str).unwrap_or(""));
-                for (audit_id, asset_id) in
-                    sync_deletes(&state.pool, auth.user.id, after_delete, now)
-                        .await
-                        .map_err(crate::error::db)?
+                let mut rows = sync_deletes_cursor(&state.pool, user_id, after_delete, now);
+                while let Some((audit_id, asset_id)) =
+                    rows.try_next().await.map_err(crate::error::db)?
                 {
-                    lines.push_str(&json_line(
-                        "AssetDeleteV1",
-                        json!({"assetId": asset_id}),
-                        &dto::ack("AssetDeleteV1", audit_id),
-                    ));
+                    if tx
+                        .send(json_line(
+                            "AssetDeleteV1",
+                            json!({"assetId": asset_id}),
+                            &dto::ack("AssetDeleteV1", audit_id),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
                 }
             }
-            "AssetExifsV1" => lines.push_str(
-                &sync_kind(
-                    &state,
-                    auth.user.id,
-                    &map,
-                    now,
-                    "AssetExifV1",
-                    ASSET_EXIF_SQL,
-                )
-                .await?,
-            ),
-            "AuthUsersV2" => lines.push_str(
-                &sync_kind(&state, auth.user.id, &map, now, "AuthUserV2", AUTH_USER_SQL).await?,
-            ),
-            "AlbumsV2" => lines
-                .push_str(&sync_kind(&state, auth.user.id, &map, now, "AlbumV2", ALBUM_SQL).await?),
-            "AlbumUsersV1" => lines.push_str(
-                &sync_kind(
-                    &state,
-                    auth.user.id,
-                    &map,
-                    now,
-                    "AlbumUserV1",
-                    ALBUM_USER_SQL,
-                )
-                .await?,
-            ),
-            "AlbumToAssetsV1" => lines.push_str(
-                &sync_kind(
-                    &state,
-                    auth.user.id,
-                    &map,
+            "AssetExifsV1" => {
+                send_sync_kind(state, user_id, map, now, "AssetExifV1", ASSET_EXIF_SQL, tx).await?
+            }
+            "AuthUsersV2" => {
+                send_sync_kind(state, user_id, map, now, "AuthUserV2", AUTH_USER_SQL, tx).await?
+            }
+            "AlbumsV2" => {
+                send_sync_kind(state, user_id, map, now, "AlbumV2", ALBUM_SQL, tx).await?
+            }
+            "AlbumUsersV1" => {
+                send_sync_kind(state, user_id, map, now, "AlbumUserV1", ALBUM_USER_SQL, tx).await?
+            }
+            "AlbumToAssetsV1" => {
+                send_sync_kind(
+                    state,
+                    user_id,
+                    map,
                     now,
                     "AlbumToAssetV1",
                     ALBUM_ASSET_SQL,
+                    tx,
                 )
-                .await?,
-            ),
-            "PeopleV1" => lines.push_str(
-                &sync_kind(&state, auth.user.id, &map, now, "PersonV1", PERSON_SQL).await?,
-            ),
-            "AssetFacesV3" => lines.push_str(
-                &sync_kind(&state, auth.user.id, &map, now, "AssetFaceV3", FACE_SQL).await?,
-            ),
-            "PartnersV1" => lines.push_str(
-                &sync_kind(&state, auth.user.id, &map, now, "PartnerV1", PARTNER_SQL).await?,
-            ),
-            "StacksV1" => lines
-                .push_str(&sync_kind(&state, auth.user.id, &map, now, "StackV1", STACK_SQL).await?),
-            "UserMetadataV1" => lines.push_str(
-                &sync_kind(
-                    &state,
-                    auth.user.id,
-                    &map,
-                    now,
-                    "UserMetadataV1",
-                    METADATA_SQL,
-                )
-                .await?,
-            ),
+                .await?
+            }
+            "PeopleV1" => {
+                send_sync_kind(state, user_id, map, now, "PersonV1", PERSON_SQL, tx).await?
+            }
+            "AssetFacesV3" => {
+                send_sync_kind(state, user_id, map, now, "AssetFaceV3", FACE_SQL, tx).await?
+            }
+            "PartnersV1" => {
+                send_sync_kind(state, user_id, map, now, "PartnerV1", PARTNER_SQL, tx).await?
+            }
+            "StacksV1" => {
+                send_sync_kind(state, user_id, map, now, "StackV1", STACK_SQL, tx).await?
+            }
+            "UserMetadataV1" => {
+                send_sync_kind(state, user_id, map, now, "UserMetadataV1", METADATA_SQL, tx).await?
+            }
             _ => {}
         }
     }
-    lines.push_str(&json_line(
-        "SyncCompleteV1",
-        json!({}),
-        &dto::ack("SyncCompleteV1", now),
-    ));
-    Ok(jsonl(lines))
+    let _ = tx
+        .send(json_line(
+            "SyncCompleteV1",
+            json!({}),
+            &dto::ack("SyncCompleteV1", now),
+        ))
+        .await;
+    Ok(())
 }
 
-async fn sync_kind(
+async fn send_sync_kind(
     state: &AppState,
     owner: Uuid,
     map: &HashMap<String, String>,
     now: Uuid,
     entity: &str,
     sql: &str,
-) -> Result<String, ApiError> {
+    tx: &tokio::sync::mpsc::Sender<String>,
+) -> Result<(), ApiError> {
     let after = dto::ack_id(map.get(entity).map(String::as_str).unwrap_or(""));
-    let rows = sync_json(&state.pool, sql, owner, after, now)
-        .await
-        .map_err(crate::error::db)?;
-    let mut out = String::new();
-    for (id, data) in rows {
-        out.push_str(&json_line(entity, data, &dto::ack(entity, id)));
+    let mut rows = sync_json_cursor(&state.pool, sql, owner, after, now);
+    while let Some((id, data)) = rows.try_next().await.map_err(crate::error::db)? {
+        if tx
+            .send(json_line(entity, data, &dto::ack(entity, id)))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn json_line(kind: &str, data: Value, ack: &str) -> String {
@@ -2846,6 +3235,20 @@ fn jsonl(body: String) -> Response {
             "application/jsonlines+json",
         )],
         body,
+    )
+        .into_response()
+}
+
+fn jsonl_stream(rx: tokio::sync::mpsc::Receiver<String>) -> Response {
+    use tokio_stream::StreamExt;
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .map(|line| Ok::<Bytes, std::convert::Infallible>(Bytes::from(line)));
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/jsonlines+json",
+        )],
+        Body::from_stream(stream),
     )
         .into_response()
 }
@@ -2926,7 +3329,8 @@ async fn job_command(
     match body["command"].as_str().unwrap_or("") {
         "pause" => state.jobs.set_paused(&name, true),
         "resume" | "start" => state.jobs.set_paused(&name, false),
-        "empty" | "clear-failed" => state.jobs.clear_failed(&name),
+        "empty" => state.jobs.empty(&name),
+        "clear-failed" => state.jobs.clear_failed(&name),
         _ => return Err(ApiError::bad_request("unknown command")),
     }
     Ok(StatusCode::NO_CONTENT)
@@ -3026,7 +3430,7 @@ async fn create_library_route(
         owner,
         &text(&body, "name")?,
         &strings(&body["importPaths"]),
-        &strings(&body["exclusionPatterns"]),
+        &library_exclusions(&body["exclusionPatterns"]),
     )
     .await
     .map_err(crate::error::db)?;
@@ -3134,6 +3538,35 @@ async fn create_tag(
     Ok((StatusCode::CREATED, Json(dto::tag_json(&tag))))
 }
 
+async fn upsert_tags(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let names: Vec<String> = body["tags"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    for name in &names {
+        upsert_tag(&state.pool, auth.user.id, name, None)
+            .await
+            .map_err(crate::error::db)?;
+    }
+    let rows = list_tags(&state.pool, auth.user.id)
+        .await
+        .map_err(crate::error::db)?;
+    let wanted: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(Json(Value::Array(
+        rows.iter()
+            .filter(|tag| wanted.contains(tag.value.as_str()))
+            .map(dto::tag_json)
+            .collect(),
+    )))
+}
+
 async fn tag_add(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -3141,10 +3574,36 @@ async fn tag_add(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require("asset.update")?;
-    let count = tag_assets(&state.pool, id, &uuids(&body["ids"]))
+    let asset_ids = uuids(&body["ids"]);
+    let count = tag_assets(&state.pool, id, &asset_ids)
         .await
         .map_err(crate::error::db)?;
+    enqueue_asset_tagged(&state, auth.user.id, &asset_ids).await;
     Ok(Json(json!({"count": count})))
+}
+
+pub(crate) async fn enqueue_asset_tagged(state: &AppState, owner_id: Uuid, asset_ids: &[Uuid]) {
+    for asset_id in asset_ids {
+        state.jobs.enqueue(
+            Job::new(lightbox_jobs::SIDECAR, "SidecarWrite")
+                .asset(*asset_id)
+                .with_data(json!({"action": "write"})),
+        );
+    }
+    let Ok(workflows) =
+        lightbox_db::workflows_for_trigger(&state.pool, owner_id, "AssetTagged").await
+    else {
+        return;
+    };
+    for workflow_id in workflows {
+        for asset_id in asset_ids {
+            state.jobs.enqueue(
+                Job::new(lightbox_jobs::WORKFLOW, "WorkflowAssetTrigger")
+                    .asset(*asset_id)
+                    .with_data(json!({"workflowId": workflow_id, "trigger": "AssetTagged"})),
+            );
+        }
+    }
 }
 
 async fn create_stack_route(
@@ -3310,10 +3769,12 @@ async fn oauth_callback(
             .await
             .map_err(crate::error::db)?;
     }
+    let mut welcomed = false;
     let user = if let Some(user) = user {
         user
     } else if dto::bool_at(&config, &["oauth", "autoRegister"], true) && !email.is_empty() {
         let is_admin = user_count(&state.pool).await.map_err(crate::error::db)? == 0;
+        welcomed = true;
         create_user(
             &state.pool,
             NewUser {
@@ -3332,7 +3793,30 @@ async fn oauth_callback(
     } else {
         return Err(ApiError::forbidden("no matching user"));
     };
-    session_response(&state, &headers, &user, "oauth").await
+    if welcomed {
+        let mailed = user.email.clone();
+        let greeted = user.name.clone();
+        let (text_body, html) = crate::mail::welcome(&config, &greeted, &mailed, None);
+        crate::mail::spawn_configured(
+            config.clone(),
+            mailed.clone(),
+            "Welcome to Immich".to_string(),
+            text_body,
+            html,
+        );
+    }
+    let id_token = token["id_token"].as_str().unwrap_or("").to_string();
+    let sid = crate::oauth::jwt_payload(&id_token)
+        .and_then(|payload| payload["sid"].as_str().map(str::to_string));
+    session_response(
+        &state,
+        &headers,
+        &user,
+        "oauth",
+        sid.as_deref(),
+        (!id_token.is_empty()).then_some(id_token.as_str()),
+    )
+    .await
 }
 
 async fn oauth_mobile(Query(query): Query<HashMap<String, String>>) -> Redirect {
@@ -3342,11 +3826,125 @@ async fn oauth_mobile(Query(query): Query<HashMap<String, String>>) -> Redirect 
     Redirect::temporary(url.as_str())
 }
 
-async fn oauth_link(auth: AuthUser) -> Result<StatusCode, ApiError> {
-    let _ = auth;
-    Err(ApiError::bad_request(
-        "link an account by signing in with OAuth",
-    ))
+async fn oauth_link(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.config().await;
+    if !dto::bool_at(&config, &["oauth", "enabled"], false) {
+        return Err(ApiError::bad_request("oauth is disabled"));
+    }
+    let identity = oauth_identity(&config, &body).await?;
+    if let Some(existing) = user_by_oauth(&state.pool, &identity.sub)
+        .await
+        .map_err(crate::error::db)?
+    {
+        if existing.id != auth.user.id {
+            return Err(ApiError::bad_request(
+                "This OAuth account has already been linked to another user.",
+            ));
+        }
+    }
+    sqlx::query(r#"UPDATE "user" SET "oauthId" = $2 WHERE id = $1"#)
+        .bind(auth.user.id)
+        .bind(&identity.sub)
+        .execute(&state.pool)
+        .await
+        .map_err(crate::error::db)?;
+    if let Some(session) = &auth.session {
+        lightbox_db::set_session_oauth(
+            &state.pool,
+            session.id,
+            identity.sid.as_deref(),
+            (!identity.id_token.is_empty()).then_some(identity.id_token.as_str()),
+        )
+        .await
+        .map_err(crate::error::db)?;
+    }
+    let user = user_by_id(&state.pool, auth.user.id)
+        .await
+        .map_err(crate::error::db)?
+        .ok_or_else(|| ApiError::not_found("user"))?;
+    Ok(Json(dto::user_admin(&user)))
+}
+
+struct OAuthIdentity {
+    sub: String,
+    sid: Option<String>,
+    id_token: String,
+}
+
+async fn oauth_identity(config: &Value, body: &Value) -> Result<OAuthIdentity, ApiError> {
+    let callback = text(body, "url")?;
+    let parsed = url::Url::parse(&callback).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let code = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.to_string())
+        .ok_or_else(|| ApiError::bad_request("code missing"))?;
+    let issuer = dto::str_at(config, &["oauth", "issuerUrl"]);
+    let disco: Value = reqwest::Client::new()
+        .get(format!("{issuer}/.well-known/openid-configuration"))
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let token_endpoint = disco["token_endpoint"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("token endpoint missing"))?;
+    let redirect = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "redirect_uri")
+        .map(|(_, value)| value.to_string())
+        .unwrap_or_else(|| body["redirectUri"].as_str().unwrap_or("").to_string());
+    let mut form = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code),
+        ("client_id", dto::str_at(config, &["oauth", "clientId"])),
+        (
+            "client_secret",
+            dto::str_at(config, &["oauth", "clientSecret"]),
+        ),
+        ("redirect_uri", redirect),
+    ];
+    if let Some(verifier) = body["codeVerifier"].as_str() {
+        form.push(("code_verifier", verifier.to_string()));
+    }
+    let token: Value = reqwest::Client::new()
+        .post(token_endpoint)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let access = token["access_token"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("token response missing access_token"))?;
+    let userinfo_url = disco["userinfo_endpoint"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("userinfo endpoint missing"))?;
+    let profile: Value = reqwest::Client::new()
+        .get(userinfo_url)
+        .bearer_auth(access)
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let sub = profile["sub"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("userinfo missing sub"))?
+        .to_string();
+    let id_token = token["id_token"].as_str().unwrap_or("").to_string();
+    let sid = crate::oauth::jwt_payload(&id_token)
+        .and_then(|payload| payload["sid"].as_str().map(str::to_string));
+    Ok(OAuthIdentity { sub, sid, id_token })
 }
 
 async fn oauth_unlink(
@@ -3361,8 +3959,57 @@ async fn oauth_unlink(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn oauth_backchannel() -> StatusCode {
-    StatusCode::NO_CONTENT
+async fn oauth_backchannel(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    let config = state.config().await;
+    if !dto::bool_at(&config, &["oauth", "enabled"], false) {
+        return Err(ApiError::bad_request(
+            "Received backchannel logout request but OAuth is not enabled",
+        ));
+    }
+    let token = body["logout_token"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("logout_token is required"))?;
+    let issuer = dto::str_at(&config, &["oauth", "issuerUrl"]);
+    let disco: Value = reqwest::Client::new()
+        .get(format!("{issuer}/.well-known/openid-configuration"))
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let jwks = disco["jwks_uri"].as_str().unwrap_or("");
+    let issuer_claim = disco["issuer"].as_str().unwrap_or(&issuer);
+    let claims = crate::oauth::logout_claims(
+        token,
+        issuer_claim,
+        &dto::str_at(&config, &["oauth", "clientId"]),
+        &dto::str_at(&config, &["oauth", "clientSecret"]),
+        jwks,
+    )
+    .await
+    .map_err(ApiError::bad_request)?;
+    let ended = lightbox_db::invalidate_oauth_sessions(
+        &state.pool,
+        claims.sid.as_deref(),
+        claims.sub.as_deref(),
+    )
+    .await
+    .map_err(crate::error::db)?;
+    for (session_id, user_id) in ended {
+        let _ = state
+            .hub
+            .emit_user(
+                &user_id.to_string(),
+                "on_session_delete",
+                &session_id.to_string(),
+            )
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_meta(
@@ -3491,6 +4138,24 @@ fn uuids(value: &Value) -> Vec<Uuid> {
         .unwrap_or_default()
 }
 
+fn library_exclusions(value: &Value) -> Vec<String> {
+    let given = strings(value);
+    if !given.is_empty() {
+        return given;
+    }
+    [
+        "**/@eaDir/**",
+        "**/._*",
+        "**/#recycle/**",
+        "**/#snapshot/**",
+        "**/.stversions/**",
+        "**/.stfolder/**",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -3541,43 +4206,49 @@ fn human(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+async fn stream_to_file(
+    mut field: axum::extract::multipart::Field<'_>,
+    dest: &std::path::Path,
+) -> Result<([u8; 20], u64), ApiError> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut hasher = Sha1::new();
+    let mut size = 0u64;
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+    {
+        hasher.update(&chunk);
+        size += chunk.len() as u64;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok((hasher.finalize().into(), size))
+}
+
 fn disk_space(path: &std::path::Path) -> (u64, u64, u64) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetDiskFreeSpaceExW(
-                dir: *const u16,
-                free_caller: *mut u64,
-                total: *mut u64,
-                free: *mut u64,
-            ) -> i32;
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut free_caller = 0u64;
-        let mut total = 0u64;
-        let mut free = 0u64;
-        let ok =
-            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_caller, &mut total, &mut free) };
-        if ok == 0 {
-            (0, 0, 0)
-        } else {
-            (total, total.saturating_sub(free), free)
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        (0, 0, 0)
-    }
+    let total = fs2::total_space(path).unwrap_or(0);
+    let free = fs2::available_space(path).unwrap_or(0);
+    (total, total.saturating_sub(free), free)
 }
 
 const ASSET_EXIF_SQL: &str = r#"
 SELECT e."updateId", json_build_object(
     'assetId', e."assetId", 'description', e.description, 'exifImageWidth', e."exifImageWidth",
     'exifImageHeight', e."exifImageHeight", 'fileSizeInByte', e."fileSizeInByte", 'orientation', e.orientation,
-    'dateTimeOriginal', e."dateTimeOriginal", 'modifyDate', e."modifyDate", 'timeZone', e."timeZone",
+    'dateTimeOriginal', to_char(e."dateTimeOriginal" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'modifyDate', to_char(e."modifyDate" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'timeZone', e."timeZone",
     'city', e.city, 'state', e.state, 'country', e.country, 'make', e.make, 'model', e.model,
     'lensModel', e."lensModel", 'fNumber', e."fNumber", 'focalLength', e."focalLength", 'iso', e.iso,
     'exposureTime', e."exposureTime", 'latitude', e.latitude, 'longitude', e.longitude,
@@ -3590,8 +4261,11 @@ ORDER BY e."updateId"
 
 const AUTH_USER_SQL: &str = r#"
 SELECT u."updateId", json_build_object(
-    'id', u.id, 'name', u.name, 'email', u.email, 'avatarColor', u."avatarColor", 'deletedAt', u."deletedAt",
-    'hasProfileImage', u."profileImagePath" <> '', 'profileChangedAt', u."profileChangedAt", 'isAdmin', u."isAdmin",
+    'id', u.id, 'name', u.name, 'email', u.email, 'avatarColor', u."avatarColor",
+    'deletedAt', to_char(u."deletedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'hasProfileImage', u."profileImagePath" <> '',
+    'profileChangedAt', to_char(u."profileChangedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'isAdmin', u."isAdmin",
     'pinCode', u."pinCode" IS NOT NULL, 'oauthId', u."oauthId", 'storageLabel', u."storageLabel",
     'quotaSizeInBytes', u."quotaSizeInBytes", 'quotaUsageInBytes', u."quotaUsageInBytes"
 )
@@ -3603,7 +4277,9 @@ ORDER BY u."updateId"
 
 const ALBUM_SQL: &str = r#"
 SELECT a."updateId", json_build_object(
-    'id', a.id, 'name', a."albumName", 'description', a.description, 'createdAt', a."createdAt", 'updatedAt', a."updatedAt",
+    'id', a.id, 'name', a."albumName", 'description', a.description,
+    'createdAt', to_char(a."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'updatedAt', to_char(a."updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
     'thumbnailAssetId', a."albumThumbnailAssetId", 'isActivityEnabled', a."isActivityEnabled", 'order', a."order"
 )
 FROM album a JOIN album_user au ON au."albumId" = a.id AND au."userId" = $1
@@ -3627,8 +4303,11 @@ ORDER BY aa."updateId"
 
 const PERSON_SQL: &str = r#"
 SELECT p."updateId", json_build_object(
-    'id', p."personGroupId", 'createdAt', p."createdAt", 'updatedAt', p."updatedAt", 'ownerId', p."ownerId",
-    'name', p.name, 'birthDate', p."birthDate", 'isHidden', p."isHidden", 'isFavorite', p."isFavorite",
+    'id', p."personGroupId",
+    'createdAt', to_char(p."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'updatedAt', to_char(p."updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'ownerId', p."ownerId",
+    'name', p.name, 'birthDate', to_char(p."birthDate", 'YYYY-MM-DD'), 'isHidden', p."isHidden", 'isFavorite', p."isFavorite",
     'color', p.color, 'faceAssetId', p."faceAssetId"
 )
 FROM person p WHERE p."ownerId" = $1 AND p."updateId" > $2 AND p."updateId" <= $3
@@ -3640,7 +4319,7 @@ SELECT f."updateId", json_build_object(
     'id', f.id, 'assetId', f."assetId", 'personId', f."personGroupId", 'imageWidth', f."imageWidth",
     'imageHeight', f."imageHeight", 'boundingBoxX1', f."boundingBoxX1", 'boundingBoxY1', f."boundingBoxY1",
     'boundingBoxX2', f."boundingBoxX2", 'boundingBoxY2', f."boundingBoxY2", 'sourceType', f."sourceType"::text,
-    'deletedAt', f."deletedAt", 'isVisible', f."isVisible"
+    'deletedAt', to_char(f."deletedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'isVisible', f."isVisible"
 )
 FROM asset_face f WHERE f."ownerId" = $1 AND f."updateId" > $2 AND f."updateId" <= $3
 ORDER BY f."updateId"
@@ -3653,7 +4332,10 @@ ORDER BY p."updateId"
 "#;
 
 const STACK_SQL: &str = r#"
-SELECT s."updateId", json_build_object('id', s.id, 'createdAt', s."createdAt", 'updatedAt', s."updatedAt", 'primaryAssetId', s."primaryAssetId", 'ownerId', s."ownerId")
+SELECT s."updateId", json_build_object('id', s.id,
+    'createdAt', to_char(s."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'updatedAt', to_char(s."updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'primaryAssetId', s."primaryAssetId", 'ownerId', s."ownerId")
 FROM stack s WHERE s."ownerId" = $1 AND s."updateId" > $2 AND s."updateId" <= $3
 ORDER BY s."updateId"
 "#;
@@ -3663,3 +4345,17 @@ SELECT m."updateId", json_build_object('userId', m."userId", 'key', m.key, 'valu
 FROM user_metadata m WHERE m."userId" = $1 AND m."updateId" > $2 AND m."updateId" <= $3
 ORDER BY m."updateId"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::release_is_newer;
+
+    #[test]
+    fn a_newer_release_is_above_v3_4_2() {
+        assert!(!release_is_newer("v3.4.2"));
+        assert!(!release_is_newer("v3.4.1"));
+        assert!(release_is_newer("v3.4.3"));
+        assert!(release_is_newer("v3.5.0"));
+        assert!(release_is_newer("v4.0.0"));
+    }
+}

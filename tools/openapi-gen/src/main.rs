@@ -1,4 +1,6 @@
-//! Writes the pinned Immich route list so CI can fail when the spec drifts.
+//! Writes the pinned Immich route list and DTO types so CI can fail when the spec drifts.
+
+mod dto_gen;
 
 use std::env;
 use std::fs;
@@ -13,6 +15,7 @@ fn main() -> ExitCode {
     let root = workspace_root();
     let spec_path = root.join("open-api/immich-openapi-specs.json");
     let out_path = root.join("crates/lightbox-api/src/generated/routes.rs");
+    let dto_path = root.join("crates/lightbox-api/src/generated/dto.rs");
     let bytes = fs::read(&spec_path).unwrap_or_else(|error| {
         eprintln!("read {}: {error}", spec_path.display());
         std::process::exit(1);
@@ -41,16 +44,18 @@ fn main() -> ExitCode {
         "pub const ROUTE_COUNT: usize = {};\n\n",
         routes.len()
     ));
-    body.push_str("pub static ROUTES: &[(&str, &str)] = &[\n");
+    body.push_str("#[rustfmt::skip]\npub static ROUTES: &[(&str, &str)] = &[\n");
     for (method, path) in &routes {
         body.push_str(&format!("    (\"{method}\", \"{path}\"),\n"));
     }
     body.push_str("];\n");
+    let dtos = dto_gen::render(&spec);
     if check {
         let current = fs::read_to_string(&out_path).unwrap_or_default();
-        if current != body {
+        let current_dtos = fs::read_to_string(&dto_path).unwrap_or_default();
+        if current != body || current_dtos != dtos {
             eprintln!(
-                "OpenAPI routes drifted. Run `cargo run -p openapi-gen` and commit the result."
+                "OpenAPI output drifted. Run `cargo run -p openapi-gen` and commit the result."
             );
             return ExitCode::from(1);
         }
@@ -61,6 +66,7 @@ fn main() -> ExitCode {
         fs::create_dir_all(parent).expect("mkdir generated");
     }
     fs::write(&out_path, body).expect("write routes");
+    fs::write(&dto_path, dtos).expect("write dtos");
     println!("wrote {} routes ({digest})", routes.len());
     ExitCode::SUCCESS
 }

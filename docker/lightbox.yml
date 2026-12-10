@@ -1,5 +1,5 @@
 # Same data services as Immich v3.4.2, with immich-server replaced by Lightbox.
-# Redis stays in the file so the rest of the stack matches upstream. Lightbox does not connect to it.
+# Redis stores unfinished jobs. If it is down, the server keeps the queue in memory.
 # From the repo root: docker compose --env-file .env.example -f docker/lightbox.yml up --build
 
 name: lightbox
@@ -15,12 +15,14 @@ services:
       - ${UPLOAD_LOCATION}:/data
     environment:
       IMMICH_MEDIA_LOCATION: /data
+      REDIS_HOSTNAME: redis
     env_file:
       - .env
     ports:
       - "2283:2283"
     depends_on:
       - database
+      - redis
     restart: always
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2283/api/server/ping"]

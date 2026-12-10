@@ -1,15 +1,25 @@
 //! Immich v3.4.2 compatible HTTP API.
 
+mod album_notify;
 mod auth;
 mod config;
+mod core_plugin;
 mod dto;
 mod error;
+mod extra;
 mod files;
 mod generated {
+    #[allow(dead_code)]
+    pub mod dto;
     pub mod routes;
 }
+mod license;
+mod mail;
+mod oauth;
+mod plugin_host;
 mod routes;
 mod state;
+mod webauthn;
 mod worker;
 
 use std::sync::Arc;
@@ -18,7 +28,7 @@ use std::time::Duration;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, Request};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use lightbox_jobs::{Job, JobHandler, LIBRARY};
@@ -51,6 +61,8 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         hub: Hub::new(io.clone()),
         ml,
         exiftool: Arc::new(lightbox_media::ExifTool::new()),
+        maintenance: crate::state::Maintenance::new(),
+        album_mail: crate::state::AlbumMail::default(),
     };
     let lookup_pool = pool.clone();
     let lookup: TokenLookup = Arc::new(move |token| {
@@ -66,8 +78,30 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         })
     });
     lightbox_realtime::register_namespace(&io, lookup);
+    if let Some(url) = state.settings.redis_url.clone() {
+        match state.jobs.attach_redis(&url) {
+            Ok(()) => tracing::info!("unfinished jobs will be stored in Redis"),
+            Err(error) => {
+                tracing::warn!(%error, "Redis is configured but not reachable; jobs stay in memory");
+            }
+        }
+    }
+    if let Err(error) = lightbox_db::ensure_core_plugin(&state.pool).await {
+        tracing::warn!(%error, "core workflow plugin was not seeded");
+    }
+    state.jobs.stage_bullmq();
     let handler: Arc<dyn JobHandler> = Arc::new(state.clone());
     state.jobs.start(handler);
+    state.jobs.enqueue(
+        lightbox_jobs::Job::new(lightbox_jobs::BACKGROUND, "MemoryGenerate")
+            .with_data(serde_json::json!({"action": "memories"})),
+    );
+    if state.settings.environment == "production" {
+        state.jobs.enqueue(
+            lightbox_jobs::Job::new(lightbox_jobs::BACKGROUND, "VersionCheck")
+                .with_data(serde_json::json!({"action": "version"})),
+        );
+    }
     if state.settings.job_sweep {
         state.sweep().await;
     }
@@ -79,6 +113,10 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         .route("/favicon.ico", get(routes::favicon))
         .nest("/api", routes::api_router())
         .fallback(routes::spa_fallback)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            maintenance_gate,
+        ))
         .layer(middleware::from_fn(correlation))
         .layer(socket_layer)
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024 * 1024))
@@ -101,6 +139,43 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         .with_graceful_shutdown(shutdown())
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn maintenance_gate(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let token = request
+        .headers()
+        .get("x-immich-maintenance-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            request
+                .headers()
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|cookie| {
+                    cookie.split(';').find_map(|part| {
+                        let (name, value) = part.trim().split_once('=')?;
+                        (name == "immich_maintenance_token").then(|| value.to_string())
+                    })
+                })
+        });
+    let path = request.uri().path();
+    let open = path.starts_with("/api/admin/maintenance")
+        || path == "/api/server/ping"
+        || path == "/api/server/version"
+        || path == "/api/server/features";
+    if open || state.maintenance.allows(token.as_deref()) {
+        return next.run(request).await;
+    }
+    crate::error::ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "server is in maintenance",
+    )
+    .into_response()
 }
 
 async fn correlation(request: Request<axum::body::Body>, next: Next) -> Response {
@@ -126,11 +201,11 @@ fn watch_libraries(state: AppState) {
         let Ok(libraries) = lightbox_db::list_libraries(&state.pool).await else {
             return;
         };
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<notify::Event>(64);
         let mut watcher =
             match notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
-                if event.is_ok() {
-                    let _ = tx.blocking_send(());
+                if let Ok(event) = event {
+                    let _ = tx.blocking_send(event);
                 }
             }) {
                 Ok(watcher) => watcher,
@@ -148,14 +223,40 @@ fn watch_libraries(state: AppState) {
                 }
             }
         }
-        while rx.recv().await.is_some() {
+        while let Some(first) = rx.recv().await {
+            let mut batch = vec![first];
             tokio::time::sleep(Duration::from_secs(2)).await;
-            while rx.try_recv().is_ok() {}
-            if let Ok(libraries) = lightbox_db::list_libraries(&state.pool).await {
-                for library in libraries {
-                    state
-                        .jobs
-                        .enqueue(Job::new(LIBRARY, "LibraryScan").library(library.id));
+            while let Ok(event) = rx.try_recv() {
+                batch.push(event);
+            }
+            let Ok(libraries) = lightbox_db::list_libraries(&state.pool).await else {
+                continue;
+            };
+            for event in batch {
+                let removed = matches!(event.kind, notify::EventKind::Remove(_));
+                for path in event.paths {
+                    let Some(library) = libraries.iter().find(|library| {
+                        library
+                            .import_paths
+                            .iter()
+                            .any(|root| path.starts_with(root))
+                    }) else {
+                        continue;
+                    };
+                    if removed {
+                        state.jobs.enqueue(
+                            Job::new(LIBRARY, "LibraryRemove")
+                                .library(library.id)
+                                .with_data(serde_json::json!({
+                                    "action": "offline",
+                                    "path": path.to_string_lossy(),
+                                })),
+                        );
+                    } else {
+                        state
+                            .jobs
+                            .enqueue(Job::new(LIBRARY, "LibraryScan").library(library.id));
+                    }
                 }
             }
         }
@@ -224,5 +325,17 @@ mod tests {
             .sum::<usize>();
         assert_eq!(methods, crate::generated::routes::ROUTE_COUNT);
         assert_eq!(crate::generated::routes::ROUTES.len(), methods);
+    }
+
+    #[test]
+    fn generated_dtos_round_trip_a_string_and_an_integer_enum() {
+        let kind: crate::generated::dto::AssetTypeEnum =
+            serde_json::from_str("\"VIDEO\"").expect("asset type");
+        assert_eq!(kind, crate::generated::dto::AssetTypeEnum::Video);
+        assert_eq!(serde_json::to_string(&kind).expect("json"), "\"VIDEO\"");
+        let rung: crate::generated::dto::HlsVideoResolution =
+            serde_json::from_str("720").expect("resolution");
+        assert_eq!(rung, crate::generated::dto::HlsVideoResolution::N720);
+        assert_eq!(serde_json::to_string(&rung).expect("json"), "720");
     }
 }

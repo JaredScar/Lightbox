@@ -7,12 +7,14 @@ mod assets;
 mod auth;
 mod checks;
 mod crypto;
+mod extra;
 mod social;
 
 pub use assets::*;
 pub use auth::*;
 pub use checks::*;
 pub use crypto::*;
+pub use extra::*;
 pub use social::*;
 pub use sqlx::PgPool;
 

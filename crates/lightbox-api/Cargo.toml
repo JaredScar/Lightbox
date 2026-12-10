@@ -12,6 +12,15 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+extism.workspace = true
+jsonwebtoken.workspace = true
+rsa.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+lettre.workspace = true
 http.workspace = true
 lightbox-db = { path = "../lightbox-db" }
 lightbox-jobs = { path = "../lightbox-jobs" }
@@ -20,7 +29,9 @@ lightbox-ml = { path = "../lightbox-ml" }
 lightbox-realtime = { path = "../lightbox-realtime" }
 mime_guess.workspace = true
 notify.workspace = true
+p256.workspace = true
 hex.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 sha1.workspace = true
@@ -34,7 +45,10 @@ tower-http.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+x509-parser.workspace = true
+zip.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
+rand.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

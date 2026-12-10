@@ -6,7 +6,7 @@ Accepted, 2026-12-09. Current pin: v3.4.2 (`b6b4b80df113656bfa4872cab31c7319e894
 
 ## Decision
 
-Lightbox reports server version 3.4.2 so official clients enable the matching feature set. `featureLevel` is **1**. Passkeys (`featureLevel` 2) are not implemented, and `/.well-known/webauthn` returns 404.
+Lightbox reports server version 3.4.2 so official clients enable the matching feature set. `featureLevel` is **2**, which is the passkey level in v3.4.2. `/.well-known/webauthn` returns 404 until passkeys are enabled and `passkey.domain` is set.
 
 The OpenAPI document is stored at `open-api/immich-openapi-specs.json`. Its SHA-256 is `5f107d6fb464351992d18eff2540ce6ef21e150ed6510ca0bf2a4d7646b79a77` (1,009,532 bytes). `tools/openapi-gen` writes `crates/lightbox-api/src/generated/routes.rs` with that hash, the route count, and every HTTP method/path. CI runs `cargo run -p openapi-gen -- --check`.
 
