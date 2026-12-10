@@ -29,7 +29,7 @@ Lightbox does not create tables and does not write `version_history`. It refuses
 
 ## What you need
 
-- Rust 1.85 or newer. CI and the Docker image use 1.91.
+- Rust 1.97 or newer. The locked Wasmtime build requires it. CI, releases, and the Docker image use 1.100.1.
 - Postgres from the Immich v3.4.2 image pin in `UPSTREAM_VERSION`.
 - `IMMICH_MEDIA_LOCATION` set to an absolute path. On Windows that is a drive path (`C:\immich\library`). `/data` is absolute only inside the container.
 - `ffmpeg` and `exiftool` on `PATH` for video and metadata. The Docker image installs both.
@@ -50,7 +50,7 @@ The process listens on `IMMICH_HOST`:`IMMICH_PORT` (default `0.0.0.0:2283`). A l
 
 ## Install a release
 
-[GitHub Releases](https://github.com/JaredScar/Lightbox/releases) are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a `vMAJOR.MINOR.PATCH` tag is pushed. Rust 1.91 compiles `lightbox-server` on GitHub-hosted runners. The workflow does not publish a container image.
+[GitHub Releases](https://github.com/JaredScar/Lightbox/releases) are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a `vMAJOR.MINOR.PATCH` tag is pushed. Rust 1.100.1 compiles `lightbox-server` on GitHub-hosted runners. The workflow does not publish a container image.
 
 | File | What it does |
 |---|---|
@@ -111,7 +111,7 @@ cargo test --workspace
 cargo run -p openapi-gen -- --check
 ```
 
-CI (`.github/workflows/ci.yml`) runs those four commands on Ubuntu with Rust 1.91. The release workflow runs the same checks before it packages a tag. Tests do not need a database. They do not log in with the official mobile app or the web client.
+CI (`.github/workflows/ci.yml`) runs those four commands on Ubuntu with Rust 1.100.1. The release workflow runs the same checks before it packages a tag. Tests do not need a database. They do not log in with the official mobile app or the web client.
 
 `tools/openapi-gen` reads `open-api/immich-openapi-specs.json` and writes `crates/lightbox-api/src/generated/routes.rs`. `--check` fails when the spec bytes or the route table drift. Do not edit the generated file by hand.
 

@@ -2,7 +2,7 @@
 # Thumbnails use `vips` when it is installed, and the image crate when it is not.
 # Multi-arch buildx was not run for this tree.
 
-FROM rust:1.91-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p lightbox-server

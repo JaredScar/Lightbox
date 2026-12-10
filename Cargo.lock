@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bcrypt",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-jobs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "redis",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-ml"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-realtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "http",
  "serde",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "lightbox-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2602,7 +2602,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openapi-gen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "serde_json",
