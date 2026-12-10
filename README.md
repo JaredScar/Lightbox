@@ -46,7 +46,21 @@ cargo build --release -p lightbox-server
 
 Copy `.env.example` to `.env` and set `DB_HOSTNAME`, `DB_USERNAME`, `DB_PASSWORD`, `DB_DATABASE_NAME`, and `IMMICH_MEDIA_LOCATION`. Then run `target/release/lightbox-server` (on Windows, `lightbox-server.exe`).
 
-The process listens on `IMMICH_HOST`:`IMMICH_PORT` (default `0.0.0.0:2283`). A live process answers `GET /api/server/ping`.
+The process listens on `IMMICH_HOST`:`IMMICH_PORT` (default `0.0.0.0:2283`). A live process answers `GET /api/server/ping`. It reads `.env` beside the binary, then `.env` in the current directory. Keys in the current directory replace keys from beside the binary. Process environment wins over both files.
+
+## Install a release
+
+[GitHub Releases](https://github.com/JaredScar/Lightbox/releases) are built by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a `vMAJOR.MINOR.PATCH` tag is pushed. Rust 1.91 compiles `lightbox-server` on GitHub-hosted runners. The workflow does not publish a container image.
+
+| File | What it does |
+|---|---|
+| `Lightbox-Setup-<version>-windows-x64.exe` | Installs `lightbox-server.exe` under `C:\Program Files\Lightbox`, creates `C:\ProgramData\Lightbox\library`, and writes `.env` beside the binary when that file is missing. Adds the install directory to the system `PATH` when that task is left checked. |
+| `lightbox_<version>_amd64.deb` | Installs `/usr/bin/lightbox-server` on Debian and Ubuntu, creates a `lightbox` system user, writes `/etc/lightbox.env` when that file is missing, and installs a systemd unit. The unit is not enabled. |
+| `lightbox-<version>-linux-x64.tar.gz` | The Linux binary alone, for a host that is not Debian. |
+
+The Windows installer does not bundle Postgres, `ffmpeg`, `exiftool`, or `vips`. The `.deb` depends on `ffmpeg` and `libimage-exiftool-perl` and recommends `libvips-tools`. Edit the installed env file so `DB_HOSTNAME` and `DB_PASSWORD` point at your Postgres, then start the binary. On Linux, `systemctl enable --now lightbox` after that edit. The library path in a fresh install is `C:\ProgramData\Lightbox\library` or `/var/lib/lightbox`.
+
+A release contains that tag's server binary. It is not a claim that an official Immich client has logged in.
 
 `IMMICH_ENV` defaults to `production`. In production, and when `newVersionCheck.enabled` is true, the process requests `https://version.immich.cloud/version`. Set `IMMICH_ENV=development` to skip that request. Development also enables CORS. Production does not.
 
@@ -97,7 +111,7 @@ cargo test --workspace
 cargo run -p openapi-gen -- --check
 ```
 
-CI (`.github/workflows/ci.yml`) runs those four commands on Ubuntu with Rust 1.91. Tests do not need a database. They do not log in with the official mobile app or the web client.
+CI (`.github/workflows/ci.yml`) runs those four commands on Ubuntu with Rust 1.91. The release workflow runs the same checks before it packages a tag. Tests do not need a database. They do not log in with the official mobile app or the web client.
 
 `tools/openapi-gen` reads `open-api/immich-openapi-specs.json` and writes `crates/lightbox-api/src/generated/routes.rs`. `--check` fails when the spec bytes or the route table drift. Do not edit the generated file by hand.
 

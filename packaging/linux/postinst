@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+if ! getent passwd lightbox >/dev/null; then
+    adduser --system --group --home /var/lib/lightbox --no-create-home --shell /usr/sbin/nologin lightbox
+fi
+
+mkdir -p /var/lib/lightbox
+chown lightbox:lightbox /var/lib/lightbox
+
+if [ ! -f /etc/lightbox.env ]; then
+    cp /usr/share/lightbox/lightbox.env /etc/lightbox.env
+    chown root:lightbox /etc/lightbox.env
+    chmod 640 /etc/lightbox.env
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+
+exit 0

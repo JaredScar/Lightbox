@@ -1,0 +1,23 @@
+Lightbox is an AGPL-3.0-only server that speaks the Immich v3.4.2 HTTP API.
+It is not affiliated with the Immich project.
+
+This setup installs lightbox-server.exe. It does not install Postgres, ffmpeg,
+exiftool, or vips.
+
+Before the server can start you need:
+
+- Postgres with the Immich v3.4.2 schema (VectorChord or pgvector).
+- ffmpeg and exiftool on PATH. vips is optional and improves thumbnails.
+- The official machine-learning container and web bundle, if you want search
+  and the web UI. The installer does not include either.
+
+The installer creates C:\ProgramData\Lightbox\library and, when .env is not
+already beside the binary, writes one that points IMMICH_MEDIA_LOCATION there
+and DB_HOSTNAME at localhost. Edit C:\Program Files\Lightbox\.env and set the
+database password before you expose the server.
+
+Start it from the Lightbox Server shortcut, or run lightbox-server from a
+terminal. It listens on port 2283. GET /api/server/ping answers when it is up.
+
+Uninstall removes the program files. It leaves the library folder and .env in
+place.

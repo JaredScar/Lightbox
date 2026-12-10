@@ -128,9 +128,26 @@ fn flag(value: Option<&str>, default: bool) -> bool {
 
 fn load_dotenv_file() -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(".env") else {
-        return map;
+    // The installer writes `.env` beside the binary. The working directory
+    // overrides that file, and process environment overrides both.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            merge_dotenv(&mut map, &dir.join(".env"));
+        }
+    }
+    merge_dotenv(&mut map, std::path::Path::new(".env"));
+    map
+}
+
+fn merge_dotenv(map: &mut HashMap<String, String>, path: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
     };
+    map.extend(parse_dotenv(&text));
+}
+
+fn parse_dotenv(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -154,4 +171,15 @@ pub fn ensure_writable(path: &std::path::Path) -> Result<(), String> {
         .map_err(|error| format!("upload folder is not writable: {error}"))?;
     let _ = std::fs::remove_file(probe);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dotenv;
+
+    #[test]
+    fn dotenv_keeps_the_last_value_and_skips_comments() {
+        let map = parse_dotenv("# comment\nIMMICH_PORT=2283\nIMMICH_PORT=\"3000\"\n");
+        assert_eq!(map.get("IMMICH_PORT").map(String::as_str), Some("3000"));
+    }
 }

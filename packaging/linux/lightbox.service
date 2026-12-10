@@ -1,0 +1,17 @@
+[Unit]
+Description=Lightbox server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lightbox
+Group=lightbox
+WorkingDirectory=/var/lib/lightbox
+EnvironmentFile=-/etc/lightbox.env
+ExecStart=/usr/bin/lightbox-server
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
