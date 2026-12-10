@@ -74,9 +74,11 @@ pub fn kind_of(file_name: &str) -> AssetKind {
 }
 
 pub fn sanitize_filename(name: &str) -> String {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
+    // Both separators, on every OS. `Path::file_name` only treats `\` as a
+    // separator on Windows, so a Linux build would keep `..\secret.jpg`.
+    let base = name
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
         .unwrap_or("asset");
     let cleaned: String = base
         .chars()
@@ -88,7 +90,7 @@ pub fn sanitize_filename(name: &str) -> String {
         })
         .take(255)
         .collect();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "asset".to_string()
     } else {
         cleaned
@@ -261,8 +263,16 @@ mod tests {
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        let rendered = render_template("../{{filename}}", when, "..\\secret.jpg", "id");
-        assert!(!rendered.contains(".."));
+        for name in ["..\\secret.jpg", "../secret.jpg"] {
+            assert_eq!(
+                render_template("../{{filename}}", when, name, "id"),
+                "secret.jpg"
+            );
+        }
+        assert_eq!(
+            render_template("../{{filename}}", when, "..", "id"),
+            "asset"
+        );
     }
 
     #[test]
