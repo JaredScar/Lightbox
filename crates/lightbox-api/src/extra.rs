@@ -1690,7 +1690,7 @@ fn output_size(width: u32, height: u32, target: u32) -> (u32, u32) {
     let short = width.min(height).max(1);
     let factor = long as f64 / short as f64;
     let mut larger = (target as f64 * factor).round() as u32;
-    if larger % 2 != 0 {
+    if !larger.is_multiple_of(2) {
         larger = larger.saturating_sub(1);
     }
     if height > width {
